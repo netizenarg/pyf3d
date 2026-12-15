@@ -70,6 +70,13 @@ class Config:
         "gravity": 20.0,
         "player_height": 1.5,
         "auto_play": False,
+        "ai_profile": "professional",   # casual | assisted | professional | inhuman
+        "ai_scan_range": 60.0,
+        "ai_engage_range": 45.0,
+        "ai_health_range": 40.0,
+        "ai_loot_range": 18.0,
+        "ai_heal_threshold": 0.70,
+        "ai_critical_threshold": 0.35,
         "terrain_spacing": 1.0,
         "chunk_size": 16,
         "load_radius": 1,
@@ -88,6 +95,7 @@ class Config:
         "draw_fog": False,
         "fog_color": [0.1, 0.2, 0.3],
         "house_probability": 0.5,
+        "wraith_spawn_chance": 0.35,   # only after level 2 (20 kills) is reached
         "play_music": True,
         "play_sounds": True,
         "show_chat": True,

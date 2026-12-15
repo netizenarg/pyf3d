@@ -312,10 +312,13 @@ def run_game():
     BaseAmmo.init_geometry()
     Ammo.init_geometry()
     weapon = Weapon(damage=25, ammo_speed=35.0, ammo_range=60.0, cooldown=0.3)
+    player.bag.add_weapon(weapon)   # register the gun so Player.shoot() can find it
     player.set_weapon(weapon)
     ammo_list = [] # Create a list for active ammo
 
-    player_ai = PlayerAI(player, camera, mob_manager, health_manager, loot_manager, weapon, auto_play)
+    player_ai = PlayerAI(player, camera, mob_manager, health_manager, loot_manager, weapon,
+                         auto_play, house_manager=house_manager, config=config,
+                         terrain_func=get_height)
     player_ai.set_ammo_list(ammo_list)
 
     chat_box = ChatBox(screen.width, screen.height, network_client, config.get("show_chat", True))
@@ -372,33 +375,33 @@ def run_game():
                 glfw.set_window_should_close(window, True)
         elif action == glfw.PRESS:
             keys[key] = True
-            if key == glfw.KEY_F2:
+            if key == glfw.KEY_F2: # chat
                 chat_box.active = not chat_box.active
                 config["show_chat"] = chat_box.active
                 Config.save(config)
-            elif key == glfw.KEY_F3:
+            elif key == glfw.KEY_F3: # bounding box
                 bounding_box.enabled = not bounding_box.enabled
-            elif key == glfw.KEY_F4:
+            elif key == glfw.KEY_F4: # AIM
                 enabled = player_ai.toggle()
                 logging.info(f"Auto-play mode {'enabled' if enabled else 'disabled'}")
                 config["auto_play"] = enabled
                 Config.save(config)
-            elif key == glfw.KEY_F5:
+            elif key == glfw.KEY_F5: # dialog portals
                 if dialog_portals.active:
                     dialog_portals.close()
                 else:
                     dialog_portals.open()
-            elif key == glfw.KEY_F9:
+            elif key == glfw.KEY_F9: # dialog settings
                 dialog_settings.active = not dialog_settings.active
                 if dialog_settings.active:
                     glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_NORMAL)
                 else:
                     glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_DISABLED)
-            elif key == glfw.KEY_F10:
+            elif key == glfw.KEY_F10: # compass
                 compass.enabled = not compass.enabled
-            elif key == glfw.KEY_F11:
+            elif key == glfw.KEY_F11: # stats
                 stats_panel.enabled = not stats_panel.enabled
-            elif key == glfw.KEY_F12:
+            elif key == glfw.KEY_F12: # FPS
                 fps_overlay.enabled = not fps_overlay.enabled
                 config["show_fps"] = fps_overlay.enabled
                 Config.save(config)
@@ -520,8 +523,9 @@ def run_game():
         dt = current_time - last_time
         last_time = current_time
 
-        speed_mult = 0.5 if player_ai.enabled else 1.0
-        view, forward = camera.update(keys, dt, speed_mult, player_ai.enabled)
+        # The agent scales its own analog movement vector, so no speed penalty
+        # is applied here anymore.
+        view, forward = camera.update(keys, dt, 1.0, player_ai.enabled)
 
         if network_client:
             remote_players = network_client.get_remote_players_snapshot()
@@ -563,57 +567,28 @@ def run_game():
                         if config.get("play_sounds", False):
                             #ammo.sound_hit.play()
                             ammo.sound_damage.play()
-                    mob_manager.add_particles(ammo.position, count=12)
+                    mob_manager.add_particles(
+                        ammo.position, count=12,
+                        color=getattr(mob, 'hit_particle_color', (1.0, 0.6, 0.2)))
                     ammo.active = False
                     break
 
         player.speed = numpy.linalg.norm(numpy.array(player.position) - prev_player_pos) / dt if dt > 0 else 0.0
 
         if player_ai.enabled:
-            nearest_mob = None
-            nearest_mob_dist = 100.0
-            for mobs in mob_manager.active_mobs.values():
-                for mob in mobs:
-                    if not mob.is_alive():
-                        continue
-                    dx = mob.position[0] - player.position[0]
-                    dz = mob.position[2] - player.position[2]
-                    dist = math.hypot(dx, dz)
-                    if dist < nearest_mob_dist:
-                        nearest_mob_dist = dist
-                        nearest_mob = mob
-
-            nearest_health = None
-            nearest_health_dist = 50.0
-            for item in health_manager.active_items.values():
-                if item.collected:
-                    continue
-                pos = item.get_world_position()
-                dx = pos[0] - player.position[0]
-                dz = pos[2] - player.position[2]
-                dist = math.hypot(dx, dz)
-                if dist < nearest_health_dist:
-                    nearest_health_dist = dist
-                    nearest_health = item
-
-            nearest_loot = None
-            nearest_loot_dist = 50.0
-            for item in loot_manager.loot_items:
-                if hasattr(item, 'collected') and item.collected:
-                    continue
-                if hasattr(item, 'active') and not item.active:
-                    continue
-                dx = item.position[0] - player.position[0]
-                dz = item.position[2] - player.position[2]
-                dist = math.hypot(dx, dz)
-                if dist < nearest_loot_dist:
-                    nearest_loot_dist = dist
-                    nearest_loot = item
-
-            player_ai.update(dt, current_time, nearest_mob, nearest_health, nearest_loot)
+            player_ai.update(dt, current_time)
+            # The aim controller can move the first-person camera inside the
+            # AI update, so refresh the view matrix for rendering this frame.
+            if camera.mode == 0:
+                view = camera.get_view_matrix()
+            else:
+                tp_view = camera.refocus_third_person()
+                if tp_view is not None:
+                    view = tp_view
 
         if stats_panel.enabled:
-            stats_panel.update(auto_play=player_ai.enabled)
+            stats_panel.update(auto_play=player_ai.enabled,
+                               ai_status=player_ai.status_line())
 
         # ----- Rendering -----
         glClearColor(0.1, 0.2, 0.3, 1.0)

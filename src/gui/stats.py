@@ -100,8 +100,9 @@ class StatsPanel:
         self.width = width
         self.height = height
 
-    def update(self, auto_play=False):
+    def update(self, auto_play=False, ai_status=""):
         self.auto_play = auto_play
+        self.ai_status = ai_status
 
         # Build table content (3 rows x 4 columns)
         self.cells[0][0] = f"Level: {self.player.level}"
@@ -117,7 +118,7 @@ class StatsPanel:
         self.cells[2][0] = f'{self.player.name} ({self.player.get_id()})'
         self.cells[2][1] = self.player.familiar_name
         self.cells[2][2] = f"Auto: {'ON' if auto_play else 'OFF'}"
-        self.cells[2][3] = ""
+        self.cells[2][3] = f"AI: {ai_status}" if ai_status else ""
 
     def draw(self):
         if not self.enabled:

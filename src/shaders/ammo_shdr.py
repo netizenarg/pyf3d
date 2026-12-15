@@ -34,11 +34,12 @@ PARTICLE_AMMO_EXPLOSION_FRAGMENT_SHADER_SRC = """
 #version 330 core
 out vec4 FragColor;
 uniform float uLife;
+uniform vec3 uColor;
 void main() {
     vec2 coord = gl_PointCoord;
     float dist = length(coord - vec2(0.5));
     if (dist > 0.5) discard;
     float alpha = (1.0 - dist * 2.0) * uLife;
-    FragColor = vec4(1.0, 0.6, 0.2, alpha);
+    FragColor = vec4(uColor, alpha);
 }
 """

@@ -217,4 +217,5 @@ class Bazuka(Weapon, Loot):
         if current_time - self.last_shot_time < self.cooldown:
             return None
         self.last_shot_time = current_time
-        return BazukaAmmo(position, direction, self.damage, self.ammo_speed, self.ammo_range)
+        return BazukaAmmo(position, direction, speed=self.ammo_speed,
+                          distance=self.ammo_range, damage=self.damage)

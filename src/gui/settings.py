@@ -22,6 +22,13 @@ PROTOCOL_OPTIONS = [
     ("WebSocket (JSON)", "websocket"),
 ]
 
+AI_PROFILE_OPTIONS = [
+    ("Casual", "casual"),
+    ("Assisted", "assisted"),
+    ("Professional", "professional"),
+    ("Inhuman", "inhuman"),
+]
+
 
 class DialogSettings(Widget):
     def __init__(self, window, screen_width, screen_height, config_dict, camera, player=None,
@@ -75,6 +82,10 @@ class DialogSettings(Widget):
                         widget.set_value(current_url)
                     elif isinstance(widget, Dropdown) and widget.key == "protocol":
                         widget.set_value(current_protocol)
+            elif tab.name == "Player":
+                for widget in tab.widgets:
+                    if isinstance(widget, Dropdown) and widget.key == "ai_profile":
+                        widget.set_value(self.config.get("ai_profile", "professional"))
 
         self.rect_shader = Shader(RECT_VERTEX_SHADER, RECT_FRAGMENT_SHADER)
         self.text_shader = Shader(TEXT_VERTEX_SHADER, TEXT_FRAGMENT_SHADER)
@@ -176,6 +187,13 @@ class DialogSettings(Widget):
             else:
                 logging.warning("player_ai not available")
         player_tab.add_widget(CheckBox("Auto Play", "auto_play", 0,0,20,20, update_auto_play))
+        def update_ai_profile(value):
+            self.config["ai_profile"] = value
+            if self.player_ai:
+                self.player_ai.set_profile(value)
+        player_tab.add_widget(Dropdown("AI Profile", "ai_profile", 0,0,0,0,
+                                       AI_PROFILE_OPTIONS, update_ai_profile,
+                                       label_width=100))
         def update_play_music(value):
             self.config["play_music"] = value
             if self.music_album:

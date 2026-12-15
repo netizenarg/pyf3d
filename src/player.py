@@ -89,13 +89,15 @@ class Player:
         self.life_max = life_max
         self.mana = mana
         self.mana_max = mana_max
-        self.weapon_left = ''
-        self.weapon_right = self.bag.default_weapon
+        self.weapon_left = self.bag.default_weapon.name
+        self.weapon_right = self.bag.default_weapon.name
         self.ammo_left = 0        # ammo for left hand weapon
         self.ammo_right = -1      # -1 = infinite
         self.killed_mobs = 0
         self.familiar_name = ""
         self.movement = {'w': False, 'a': False, 's': False, 'd': False}
+        self.pitch = 0.0          # vertical look angle, radians (camera/AI shared)
+        self.ai_move = None       # world-space (x, z) analog move vector, |v| <= 1
         self.load()
         self.change_rotation_handler = None
         self.sound_level_up = LevelUp()
@@ -146,8 +148,8 @@ class Player:
             self.level = data.get('level', 0)
             self.life = data.get('life', 100)
             self.mana = data.get('mana', 100)
-            self.weapon_left = data.get('weapon_left', self.bag.default_weapon)
-            self.weapon_right = data.get('weapon_right', None)
+            self.weapon_left = data.get('weapon_left') or self.bag.default_weapon.name
+            self.weapon_right = data.get('weapon_right') or self.bag.default_weapon.name
             self.ammo_left = data.get('ammo_left', 0)
             self.ammo_right = data.get('ammo_right', -1)
             self.killed_mobs = data.get('killed_mobs', 0)

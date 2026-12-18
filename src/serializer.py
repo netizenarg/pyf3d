@@ -1,3 +1,4 @@
+import datetime
 import numpy
 import re
 import sqlite3
@@ -34,7 +35,25 @@ class Serializer:
                     ammo_right INTEGER DEFAULT -1,
                     killed_mobs INTEGER,
                     bag TEXT,
-                    familiar_name TEXT
+                    familiar_name TEXT,
+                    hero_level INTEGER DEFAULT 1,
+                    hero_seed INTEGER,
+                    hero_name TEXT,
+                    hero_player_name TEXT,
+                    hero_genome TEXT
+                )
+            ''')
+            self._migrate_player_table(cursor)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS player_heroes (
+                    player_name TEXT NOT NULL,
+                    player_id INTEGER DEFAULT -1,
+                    level INTEGER NOT NULL,
+                    seed INTEGER,
+                    style_name TEXT,
+                    genome TEXT,
+                    created_at TEXT,
+                    PRIMARY KEY (player_name, level)
                 )
             ''')
             cursor.execute('''
@@ -78,6 +97,21 @@ class Serializer:
             ''')
             conn.commit()
 
+    @staticmethod
+    def _migrate_player_table(cursor):
+        """Add columns introduced after the first save format."""
+        cursor.execute("PRAGMA table_info(player)")
+        existing = {row[1] for row in cursor.fetchall()}
+        for column, declaration in (
+            ("hero_level", "INTEGER DEFAULT 1"),
+            ("hero_seed", "INTEGER"),
+            ("hero_name", "TEXT"),
+            ("hero_player_name", "TEXT"),
+            ("hero_genome", "TEXT"),
+        ):
+            if column not in existing:
+                cursor.execute(f"ALTER TABLE player ADD COLUMN {column} {declaration}")
+
     def update(self, table, fields, values, where="id = 1"):
         if table not in self.allowed_tables:
             logging.error(f"Table '{table}' not allowed for update")
@@ -104,12 +138,14 @@ class Serializer:
                 (id, pos_x, pos_y, pos_z, portal_x, portal_y, portal_z,
                  height, speed, level, life, mana,
                  weapon_left, weapon_right, ammo_left, ammo_right,
-                 killed_mobs, bag, familiar_name)
+                 killed_mobs, bag, familiar_name,
+                 hero_level, hero_seed, hero_name, hero_player_name, hero_genome)
                 VALUES (1, :pos_x, :pos_y, :pos_z,
                         :portal_x, :portal_y, :portal_z,
                         :height, :speed, :level, :life, :mana,
                         :weapon_left, :weapon_right, :ammo_left, :ammo_right,
-                        :killed_mobs, :bag, :familiar_name)
+                        :killed_mobs, :bag, :familiar_name,
+                        :hero_level, :hero_seed, :hero_name, :hero_player_name, :hero_genome)
             ''', player_data)
 
     def load_player(self):
@@ -137,9 +173,136 @@ class Serializer:
                     'ammo_right': row['ammo_right'],
                     'killed_mobs': row['killed_mobs'],
                     'bag': row['bag'],
-                    'familiar_name': row['familiar_name']
+                    'familiar_name': row['familiar_name'],
+                    'hero_level': row['hero_level'],
+                    'hero_seed': row['hero_seed'],
+                    'hero_name': row['hero_name'],
+                    'hero_player_name': row['hero_player_name'],
+                    'hero_genome': row['hero_genome'],
                 }
             return None
+
+    # ------------------------------------------------------------------
+    # Mutated hero models
+    # ------------------------------------------------------------------
+    def save_hero_model(self, player_name, level, genome, player_id=-1, style_name=""):
+        """Persist one mutated hero genome for the current local player.
+
+        The full evolution history is kept in ``player_heroes`` so every
+        level-up can be restored, while the newest genome is also mirrored in
+        the ``player`` row for quick loads.
+        """
+        payload = json.dumps(genome, sort_keys=True, separators=(',', ':'))
+        style = style_name or genome.get('style', '')
+        try:
+            seed = int(genome.get('seed'))
+        except (TypeError, ValueError):
+            seed = None
+        if seed is not None and not (-2**63 <= seed <= 2**63 - 1):
+            seed &= 0x7FFF_FFFF_FFFF_FFFF
+        created = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+        try:
+            player_id = int(player_id)
+        except (TypeError, ValueError):
+            player_id = -1
+        # Network ids are unsigned 64-bit; SQLite INTEGER is signed 64-bit.
+        if not (-2**63 <= player_id <= 2**63 - 1):
+            player_id &= 0x7FFF_FFFF_FFFF_FFFF
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT OR REPLACE INTO player_heroes
+                (player_name, player_id, level, seed, style_name, genome, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (player_name or '', player_id, int(level), seed, style, payload, created))
+            cursor.execute('''
+                UPDATE player
+                SET hero_level = ?, hero_seed = ?, hero_name = ?,
+                    hero_player_name = ?, hero_genome = ?
+                WHERE id = 1
+            ''', (int(level), seed, style, player_name or '', payload))
+            conn.commit()
+
+    def load_hero_model(self, player_name, level):
+        """Return the exact genome saved for ``level`` (or ``None``)."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT player_name, player_id, level, seed, style_name, genome, created_at
+                FROM player_heroes
+                WHERE player_name = ? AND level = ?
+            ''', (player_name or '', int(level)))
+            row = cursor.fetchone()
+            return self._hero_row_to_dict(row)
+
+    def load_latest_hero_model(self, player_name, max_level=None):
+        """Return the most recent genome at or below ``max_level``."""
+        query = '''
+            SELECT player_name, player_id, level, seed, style_name, genome, created_at
+            FROM player_heroes
+            WHERE player_name = ?
+        '''
+        params = [player_name or '']
+        if max_level is not None:
+            query += ' AND level <= ?'
+            params.append(int(max_level))
+        query += ' ORDER BY level DESC LIMIT 1'
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            row = cursor.fetchone()
+            return self._hero_row_to_dict(row)
+
+    def load_hero_history(self, player_name):
+        """Full level-by-level mutation history for a player (oldest first)."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT player_name, player_id, level, seed, style_name, genome, created_at
+                FROM player_heroes
+                WHERE player_name = ?
+                ORDER BY level ASC
+            ''', (player_name or '',))
+            return [record for record in (self._hero_row_to_dict(row) for row in cursor.fetchall()) if record]
+
+    def clear_hero_models(self, player_name=None):
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            if player_name is None:
+                cursor.execute('DELETE FROM player_heroes')
+                cursor.execute('''
+                    UPDATE player SET hero_level = 1, hero_seed = NULL,
+                                      hero_name = NULL, hero_player_name = NULL,
+                                      hero_genome = NULL
+                    WHERE id = 1
+                ''')
+            else:
+                cursor.execute('DELETE FROM player_heroes WHERE player_name = ?', (player_name,))
+            conn.commit()
+
+    @staticmethod
+    def _hero_row_to_dict(row):
+        if row is None:
+            return None
+        try:
+            genome = json.loads(row['genome']) if row['genome'] else None
+        except (TypeError, ValueError) as err:
+            logging.error(f"Failed to decode hero genome: {err}")
+            return None
+        if not isinstance(genome, dict):
+            return None
+        return {
+            'player_name': row['player_name'],
+            'player_id': row['player_id'],
+            'level': row['level'],
+            'seed': row['seed'],
+            'style_name': row['style_name'],
+            'genome': genome,
+            'created_at': row['created_at'],
+        }
 
     def clear_chunks(self, portal=False):
         with sqlite3.connect(self.db_path) as conn:

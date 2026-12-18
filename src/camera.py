@@ -151,19 +151,29 @@ class Camera:
         self.update_vectors()
 
     def process_keyboard(self, keys, dt, forward=None, speed_multiplier=1.0):
-        old_pos = numpy.array(self.position) if self.mode == 0 else numpy.array(self.player.position)
-        if self.mode == 1: # Third‑person: move the player relative to camera direction
-            cam_right = numpy.cross(forward, numpy.array([0, 1, 0]))
-            if numpy.linalg.norm(cam_right) > 0:
-                cam_right /= numpy.linalg.norm(cam_right)
-            move_dir_forward = forward
+        speed = self.movement_speed * dt * speed_multiplier
+
+        # The auto-play agent drives movement with a world-space analog vector,
+        # which yields smooth orbiting/kiting instead of binary key stepping.
+        ai_move = getattr(self.player, 'ai_move', None) if self.ai_active else None
+        if ai_move is not None:
+            move = numpy.array([ai_move[0], 0.0, ai_move[1]], dtype=float)
+            length = numpy.linalg.norm(move)
+            if length > 1.0:
+                move /= length
+        elif self.mode == 1:  # Third person: move the player relative to camera
+            base_forward = forward if forward is not None else numpy.array([0.0, 0.0, -1.0])
+            cam_right = numpy.cross(base_forward, numpy.array([0.0, 1.0, 0.0]))
+            cam_right_len = numpy.linalg.norm(cam_right)
+            if cam_right_len > 0.0:
+                cam_right /= cam_right_len
+            move_dir_forward = base_forward
             move_dir_right = cam_right
-            if self.ai_active: # Use player's own forward/right (AI moves where it faces)
+            if self.ai_active:  # legacy fallback: use the player's own axes
                 player_forward = numpy.array([math.sin(self.player.yaw), 0.0, math.cos(self.player.yaw)])
                 player_right = numpy.array([player_forward[2], 0.0, -player_forward[0]])
                 move_dir_forward = player_forward
                 move_dir_right = player_right
-            speed = self.movement_speed * dt * speed_multiplier
             move = numpy.array([0.0, 0.0, 0.0])
             if self.player.movement.get('w', False):
                 move += move_dir_forward
@@ -174,70 +184,72 @@ class Camera:
             if self.player.movement.get('d', False):
                 move += move_dir_right
             if keys.get(glfw.KEY_W, False):
-                move += forward
+                move += base_forward
             if keys.get(glfw.KEY_S, False):
-                move -= forward
+                move -= base_forward
             if keys.get(glfw.KEY_A, False):
                 move -= cam_right
             if keys.get(glfw.KEY_D, False):
                 move += cam_right
-            if numpy.linalg.norm(move) > 0:
+            if numpy.linalg.norm(move) > 0.0:
                 move = move / numpy.linalg.norm(move)
-            new_pos = numpy.array(self.player.position) + move * speed
-            new_pos[1] = self.player.position[1]
-            # Collision resolution
-            if self.house_manager and self.house_manager.collides_with_point(new_pos):
-                resolved = False
-                test_pos = numpy.array(self.player.position)
-                test_pos[0] = new_pos[0]
-                if not self.house_manager.collides_with_point(test_pos):
-                    new_pos = test_pos
-                    resolved = True
-                else:
-                    test_pos = numpy.array(self.player.position)
-                    test_pos[2] = new_pos[2]
-                    if not self.house_manager.collides_with_point(test_pos):
-                        new_pos = test_pos
-                        resolved = True
-                if not resolved:
-                    new_pos = old_pos
-            self.player.position = tuple(new_pos)
-        else:  # First‑person: move the camera, player follows
-            speed = self.movement_speed * dt * speed_multiplier
-            new_pos = numpy.array(self.position)
-            # Horizontal movement based on input
+        else:  # First person: move the camera, the player follows
+            move = numpy.array([0.0, 0.0, 0.0])
             if self.player.movement.get('w', False) or keys.get(glfw.KEY_W, False):
-                new_pos += self.front * speed
+                move += self.front
             if self.player.movement.get('s', False) or keys.get(glfw.KEY_S, False):
-                new_pos -= self.front * speed
+                move -= self.front
             if self.player.movement.get('a', False) or keys.get(glfw.KEY_A, False):
-                new_pos -= self.right * speed
+                move -= self.right
             if self.player.movement.get('d', False) or keys.get(glfw.KEY_D, False):
-                new_pos += self.right * speed
+                move += self.right
 
-            # Keep current Y (physics will update it later)
-            new_pos[1] = self.position[1]
+        origin = self.position if self.mode == 0 else self.player.position
+        new_pos = numpy.array(origin) + move * speed
+        new_pos[1] = origin[1]  # keep Y: physics updates it afterwards
 
-            # Collision resolution with houses (only horizontal sliding)
-            if self.house_manager and self.house_manager.collides_with_point(new_pos):
-                resolved = False
-                test_pos = numpy.array(self.position)
-                # Try moving only X
-                test_pos[0] = new_pos[0]
+        # Collision resolution with houses (horizontal sliding only)
+        if self.house_manager and self.house_manager.collides_with_point(new_pos):
+            resolved = False
+            test_pos = numpy.array(origin)
+            test_pos[0] = new_pos[0]
+            if not self.house_manager.collides_with_point(test_pos):
+                new_pos = test_pos
+                resolved = True
+            else:
+                test_pos = numpy.array(origin)
+                test_pos[2] = new_pos[2]
                 if not self.house_manager.collides_with_point(test_pos):
                     new_pos = test_pos
                     resolved = True
-                else:
-                    test_pos = numpy.array(self.position)
-                    test_pos[2] = new_pos[2]
-                    if not self.house_manager.collides_with_point(test_pos):
-                        new_pos = test_pos
-                        resolved = True
-                if not resolved:
-                    new_pos = old_pos
-            # Update camera position and sync player
+            if not resolved:
+                new_pos = numpy.array(origin)
+
+        if self.mode == 0:
             self.position = new_pos
-            self.player.position = (self.position[0], self.position[1], self.position[2])
+            self.player.position = (new_pos[0], new_pos[1], new_pos[2])
+        else:
+            self.player.position = tuple(new_pos)
+
+    def refocus_third_person(self):
+        """Recompute the third-person view after external input (auto-play).
+
+        The agent turns the player inside its own update, after ``update()``
+        already produced a view matrix.  Calling this keeps the camera glued
+        behind the player on the same frame instead of lagging one frame.
+        """
+        if self.mode != 1:
+            return None
+        self.yaw = math.degrees(self.player.yaw)
+        forward = numpy.array([math.sin(self.player.yaw), 0.0, math.cos(self.player.yaw)])
+        cam_pos = numpy.array(self.player.position) - forward * self.distance
+        cam_pos[1] += self.height_offset
+        ground_y = get_height(cam_pos[0], cam_pos[2])
+        if cam_pos[1] < ground_y + 0.5:
+            cam_pos[1] = ground_y + 0.5
+        self.position = cam_pos
+        return self.look_at(cam_pos, numpy.array(self.player.position),
+                            numpy.array([0.0, 1.0, 0.0]))
 
     def get_view_matrix(self):
         f = self.front

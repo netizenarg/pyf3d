@@ -44,10 +44,11 @@ def get_aimed_mob(camera, mob_manager, max_distance=50.0):
 
 
 class Particle:
-    __slots__ = ('position', 'life')
-    def __init__(self, position):
+    __slots__ = ('position', 'life', 'color')
+    def __init__(self, position, color=(1.0, 0.6, 0.2)):
         self.position = numpy.array(position, dtype=float)
         self.life = 1.0
+        self.color = numpy.asarray(color, dtype=numpy.float32)
 
 
 class FlyingPart:
@@ -96,6 +97,43 @@ class FlyingPart:
 
 class Mob:
 
+    # --- extension points -------------------------------------------------
+    #: Registry of mob subclasses used by :meth:`from_dict`.
+    MOB_TYPES = {}
+
+    #: Height of the mob origin above the terrain.
+    ground_offset = 0.5
+    #: Offset of the health bar above the mob origin.
+    health_bar_offset = 1.2
+
+    #: Sounds instantiated per mob (``None`` disables the slot).
+    SOUND_DIE_CLASS = Groan
+    SOUND_ATTACK_CLASS = None
+    SOUND_IDLE_CLASS = None
+    #: Generated sound buffers are shared between mobs of the same type.
+    SOUND_CACHE = {}
+
+    #: Death effect flags consumed by :meth:`MobManager.dismantle_mob`.
+    death_shatters = True
+    death_particle_color = (1.0, 0.6, 0.2)
+    death_particle_count = 20
+    #: Colour of the sparks emitted when the mob is hit.
+    hit_particle_color = (1.0, 0.6, 0.2)
+
+    @classmethod
+    def register_type(cls, npc_type, mob_class):
+        """Register a mob subclass so it can be restored from a save game."""
+        Mob.MOB_TYPES[npc_type] = mob_class
+
+    @classmethod
+    def _get_sound(cls, npc_type, slot, sound_class):
+        if sound_class is None:
+            return None
+        key = (npc_type, slot, sound_class)
+        if key not in Mob.SOUND_CACHE:
+            Mob.SOUND_CACHE[key] = sound_class()
+        return Mob.SOUND_CACHE[key]
+
     def __init__(self, position, chunk_cx, chunk_cz, collision_radius = 0.6,
                  speed=1.5, follow_range=8.0, attack_range=2.0, damage=5, npc_type="basic"):
         self.position = numpy.array(position, dtype=float)
@@ -111,12 +149,21 @@ class Mob:
         self.health = self.max_health
         self.attack_cooldown = 0.0
         self.loot_type = None
-        self.sound_die = Groan()
+        self.age = 0.0
+        self.yaw = 0.0
+
+        self.sound_die = self._get_sound(npc_type, 'die', self.SOUND_DIE_CLASS)
+        self.sound_attack = self._get_sound(npc_type, 'attack', self.SOUND_ATTACK_CLASS)
+        self.sound_idle = self._get_sound(npc_type, 'idle', self.SOUND_IDLE_CLASS)
+        self.idle_timer = random.uniform(5.0, 12.0)
 
     def update(self, dt, player_pos, phys_size):
+        self.age += dt
         dx = player_pos[0] - self.position[0]
         dz = player_pos[2] - self.position[2]
         dist = math.hypot(dx, dz)
+        if dist > 0.01:
+            self.yaw = math.atan2(dx, dz)
         if dist < self.collision_radius:
             if dist > 0.01: # push away from player
                 push_dir_x = -dx / dist
@@ -128,12 +175,12 @@ class Mob:
             self.position[2] += push_dir_z * push
             new_cx = int(self.position[0] // phys_size)
             new_cz = int(self.position[2] // phys_size)
-            self.position[1] = get_height(self.position[0], self.position[2]) + 0.5
+            self.position[1] = get_height(self.position[0], self.position[2]) + self.ground_offset
             return new_cx, new_cz
         if dist < (self.follow_range * 1.5) and dist > 0.5:
             move = numpy.array([dx / dist, 0.0, dz / dist]) * self.speed * dt
             new_pos = self.position + move
-            new_pos[1] = get_height(new_pos[0], new_pos[2]) + 0.5
+            new_pos[1] = get_height(new_pos[0], new_pos[2]) + self.ground_offset
             self.position = new_pos
         new_cx = int(self.position[0] // phys_size)
         new_cz = int(self.position[2] // phys_size)
@@ -142,6 +189,7 @@ class Mob:
     def to_dict(self):
         return {
             'pos_x': self.position[0], 'pos_y': self.position[1], 'pos_z': self.position[2],
+            'yaw': self.yaw,
             'npc_type': self.npc_type, 'speed': self.speed,
             'follow_range': self.follow_range, 'attack_range': self.attack_range,
             'damage': self.damage, 'health': self.health, 'max_health': self.max_health
@@ -149,15 +197,18 @@ class Mob:
 
     @classmethod
     def from_dict(cls, data, chunk_cx, chunk_cz):
-        mob = cls(
+        npc_type = data.get('npc_type', 'basic')
+        mob_class = Mob.MOB_TYPES.get(npc_type, cls)
+        mob = mob_class(
             position=(data['pos_x'], data['pos_y'], data['pos_z']),
             chunk_cx=chunk_cx, chunk_cz=chunk_cz,
             speed=data.get('speed', 2.5), follow_range=data.get('follow_range', 15.0),
             attack_range=data.get('attack_range', 2.0), damage=data.get('damage', 10),
-            npc_type=data.get('npc_type', 'basic')
+            npc_type=npc_type
         )
         mob.health = data.get('health', mob.max_health)
         mob.max_health = data.get('max_health', mob.max_health)
+        mob.yaw = data.get('yaw', 0.0)
         return mob
 
     def take_damage(self, amount):
@@ -395,8 +446,17 @@ class MobManager:
         self.loot_manager = loot_manager
         self.house_manager = house_manager
 
-        # Mob model
+        # Mob models, keyed by npc_type.  Importing the wraith module registers
+        # its class in Mob.MOB_TYPES as a side effect.
+        from mob_wraith import Wraith, WraithModel
+
+        self.wraith_class = Wraith
         self.mob_model = MobModel(Shader(MOB_VERTEX_SHADER_SRC, MOB_FRAGMENT_SHADER_SRC))
+        self.wraith_model = WraithModel()
+        self.mob_models = {
+            'basic': self.mob_model,
+            'wraith': self.wraith_model,
+        }
 
         # Expose VAOs for parts drawing
         self.sphere_vao = self.mob_model.sphere_vao
@@ -429,7 +489,28 @@ class MobManager:
                 if dist > 40.0:
                     continue
                 health_percent = mob.health / mob.max_health
-                self.health_bar.draw(mob.position, health_percent, view, proj, camera_pos)
+                self.health_bar.draw(mob.position, health_percent, view, proj, camera_pos,
+                                     y_offset=getattr(mob, 'health_bar_offset', 1.2))
+
+    def _wraiths_unlocked(self):
+        """Whether the player has unlocked free look in all directions.
+
+        The camera becomes fully controllable at level 2, which is reached
+        after the first 20 kills (``Player.add_kill`` levels up every 10
+        kills).  Wraiths are gated behind that same milestone.
+        """
+        return getattr(self.player, 'level', 0) >= 2
+
+    def _filter_locked_mobs(self, mobs):
+        """Drop monster types whose unlock milestone has not been reached.
+
+        Spawn generation already checks the milestone, but chunks saved by an
+        older build (or by a previous, now-reset player) can still contain
+        wraith entries.  Those must not be restored before level 2 either.
+        """
+        if self._wraiths_unlocked():
+            return mobs
+        return [m for m in mobs if getattr(m, 'npc_type', 'basic') != 'wraith']
 
     def _generate_mobs_for_chunk(self, cx, cz):
         world_min_x = cx * self.phys_size
@@ -437,15 +518,26 @@ class MobManager:
         world_max_x = world_min_x + self.phys_size
         world_max_z = world_min_z + self.phys_size
         count = random.randint(0, 1)
+
+        config = getattr(self.player, 'config', {}) or {}
+        wraith_chance = config.get('wraith_spawn_chance', 0.35)
+        wraith_unlocked = self._wraiths_unlocked()
+
         mobs = []
         for _ in range(count):
             x = random.uniform(world_min_x, world_max_x)
             z = random.uniform(world_min_z, world_max_z)
             y = get_height(x, z) + 0.5
-            mob = Mob((x, y, z), cx, cz)
-            mob.max_health = random.randint(30, 80)
-            mob.health = mob.max_health
-            mob.damage = random.randint(8, 20)
+            if wraith_unlocked and random.random() < wraith_chance:
+                mob = self.wraith_class((x, y, z), cx, cz)
+                mob.max_health = random.randint(60, 95)
+                mob.health = mob.max_health
+                mob.damage = random.randint(12, 22)
+            else:
+                mob = Mob((x, y, z), cx, cz)
+                mob.max_health = random.randint(30, 80)
+                mob.health = mob.max_health
+                mob.damage = random.randint(8, 20)
             if random.random() < 1.0:
                 loot_keys = list(LOOT_TYPES.keys())
                 if loot_keys:
@@ -461,9 +553,14 @@ class MobManager:
         if pending:
             mobs_data.extend(pending)
         if mobs_data:
-            return [Mob.from_dict(d, cx, cz) for d in mobs_data]
-        else:
+            mobs = [Mob.from_dict(d, cx, cz) for d in mobs_data]
+            allowed = self._filter_locked_mobs(mobs)
+            if allowed:
+                return allowed
+            # The saved chunk contained only locked monster types.  Replace
+            # them with a fresh basic population instead of an empty chunk.
             return self._generate_mobs_for_chunk(cx, cz)
+        return self._generate_mobs_for_chunk(cx, cz)
 
     def _update_spatial_grid(self):
         """Rebuild grid based on current mob positions (called each frame)."""
@@ -524,23 +621,29 @@ class MobManager:
             pos = mob.position + numpy.array(offset)
             self.dead_parts.append(FlyingPart(pos, direction, mesh_type, scale, lifetime))
 
-        # Body – slides left
-        add_part((0.0, 0.2, 0.0), left, 'sphere', (0.8, 0.6, 0.8))
-        # Head – slides right
-        add_part((0.0, 0.5, 0.5), right, 'sphere', (0.5, 0.5, 0.5))
-        # Front legs – slide forward
-        front_leg_offsets = [(-0.4, 0.0, -0.5), (0.4, 0.0, -0.5)]
-        for off in front_leg_offsets:
-            add_part(off, forward, 'sphere', (0.3, 0.2, 0.3))
-        # Hind legs – slide backward
-        hind_leg_offsets = [(-0.4, 0.0, 0.5), (0.4, 0.0, 0.5)]
-        for off in hind_leg_offsets:
-            add_part(off, backward, 'sphere', (0.3, 0.2, 0.3))
-        # Tail – slides backward
-        add_part((0.0, 0.2, -0.7), backward, 'pyramid', (0.2, 0.15, 0.4))
-        #logging.debug(f"dismantle_mob added {len(self.dead_parts)} parts")
+        # Some mob types (e.g. wraiths) dissolve instead of breaking apart.
+        if getattr(mob, 'death_shatters', True):
+            # Body – slides left
+            add_part((0.0, 0.2, 0.0), left, 'sphere', (0.8, 0.6, 0.8))
+            # Head – slides right
+            add_part((0.0, 0.5, 0.5), right, 'sphere', (0.5, 0.5, 0.5))
+            # Front legs – slide forward
+            front_leg_offsets = [(-0.4, 0.0, -0.5), (0.4, 0.0, -0.5)]
+            for off in front_leg_offsets:
+                add_part(off, forward, 'sphere', (0.3, 0.2, 0.3))
+            # Hind legs – slide backward
+            hind_leg_offsets = [(-0.4, 0.0, 0.5), (0.4, 0.0, 0.5)]
+            for off in hind_leg_offsets:
+                add_part(off, backward, 'sphere', (0.3, 0.2, 0.3))
+            # Tail – slides backward
+            add_part((0.0, 0.2, -0.7), backward, 'pyramid', (0.2, 0.15, 0.4))
+            #logging.debug(f"dismantle_mob added {len(self.dead_parts)} parts")
 
-        self.add_particles(impact_point, count=20)
+        self.add_particles(
+            impact_point,
+            count=getattr(mob, 'death_particle_count', 20),
+            color=getattr(mob, 'death_particle_color', (1.0, 0.6, 0.2)),
+        )
 
     def get_nearby_mobs(self, center, radius):
         """Return mobs within a radius using grid lookup."""
@@ -593,6 +696,8 @@ class MobManager:
         mobs_to_remove = []
         mobs_to_add = []
         all_mobs = []  # list of all mobs for collision resolution
+        config = getattr(self.player, 'config', {}) or {}
+        play_sounds = config.get('play_sounds', False)
         for chunk_key, mobs in list(self.active_mobs.items()):
             for i, mob in enumerate(mobs):
                 new_cx, new_cz = mob.update(dt, player_pos, self.phys_size)
@@ -606,7 +711,15 @@ class MobManager:
                     else:
                         pending = self.pending_mobs.setdefault(new_key, [])
                         pending.append(mob.to_dict())
-                mob.attack_enemy(self.player, dt)
+                if mob.attack_enemy(self.player, dt) and play_sounds and mob.sound_attack:
+                    mob.sound_attack.play()
+                # Idle sounds for mob types that have one (e.g. wraith moans).
+                if mob.sound_idle is not None:
+                    mob.idle_timer -= dt
+                    if mob.idle_timer <= 0.0:
+                        mob.idle_timer = random.uniform(7.0, 15.0)
+                        if play_sounds and numpy.linalg.norm(mob.position - player_pos) < 25.0:
+                            mob.sound_idle.play()
                 all_mobs.append(mob)
 
         # Apply removals
@@ -633,7 +746,7 @@ class MobManager:
                 push = overlap / dist
                 mob.position[0] += dx * push
                 mob.position[2] += dz * push
-                mob.position[1] = get_height(mob.position[0], mob.position[2]) + 0.5
+                mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
 
         # Mob-mob collision resolution (multiple iterations)
         for _ in range(3):
@@ -651,7 +764,7 @@ class MobManager:
                         mob2.position[2] -= dz * push
             # Update heights after each iteration
             for mob in all_mobs:
-                mob.position[1] = get_height(mob.position[0], mob.position[2]) + 0.5
+                mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
 
         # House collision resolution (after mob‑mob and before final height update)
         if self.house_manager is not None:
@@ -662,7 +775,7 @@ class MobManager:
 
         # Update heights after all collision resolutions
         for mob in all_mobs:
-            mob.position[1] = get_height(mob.position[0], mob.position[2]) + 0.5
+            mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
 
         # Update particles and dead parts
         self.particles = [p for p in self.particles if p.life > 0]
@@ -672,10 +785,12 @@ class MobManager:
         self._update_spatial_grid()
 
     def draw(self, view, projection, light_dir, light_intensity, screen_width, screen_height):
-        # Draw mobs
+        # Draw mobs with the model registered for their npc_type.
         for mobs in self.active_mobs.values():
             for mob in mobs:
-                self.mob_model.draw(mob, view, projection, light_dir, light_intensity, self.player.position)
+                model = self.mob_models.get(getattr(mob, 'npc_type', 'basic'), self.mob_model)
+                model.draw(mob, view, projection, light_dir, light_intensity,
+                           self.player.position)
         if self.particles: # Draw particles (point sprites)
             glEnable(GL_BLEND)
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -691,6 +806,7 @@ class MobManager:
             for i, p in enumerate(self.particles):
                 self.particle_shader.set_float("uSize", 20.0)
                 self.particle_shader.set_float("uLife", p.life)
+                self.particle_shader.set_vec3("uColor", p.color)
                 glDrawArrays(GL_POINTS, i, 1)
             glBindVertexArray(0)
             glDisable(GL_PROGRAM_POINT_SIZE)
@@ -714,9 +830,9 @@ class MobManager:
             glBindVertexArray(0)
         self.draw_health_bars(view, projection, self.player.position)
 
-    def add_particles(self, position, count=8):
+    def add_particles(self, position, count=8, color=(1.0, 0.6, 0.2)):
         for _ in range(count):
-            self.particles.append(Particle(position))
+            self.particles.append(Particle(position, color))
 
     def shutdown(self):
         for (cx, cz), mobs in self.active_mobs.items():

@@ -1,8 +1,7 @@
 import numpy
 
 from player_model import PlayerModel
-from shaders.shader import Shader
-from shaders.remote_player_shdr import REMOTE_PLAYER_VERTEX_SHADER_SRC, REMOTE_PLAYER_FRAGMENT_SHADER_SRC
+
 
 class RemotePlayer:
     def __init__(self, player_id, name, position, yaw, health, max_health):
@@ -12,7 +11,7 @@ class RemotePlayer:
         self.yaw = yaw
         self.health = health
         self.max_health = max_health
-        self.model = PlayerModel(Shader(REMOTE_PLAYER_VERTEX_SHADER_SRC, REMOTE_PLAYER_FRAGMENT_SHADER_SRC))
+        self.model = PlayerModel()
 
     def get_id(self):
         return self.plid

@@ -8,6 +8,14 @@ from camera import get_height
 from weapon import BaseWeapon, Weapon
 from bazuka import Bazuka
 from media.sounds import LevelUp
+from player_mutation import (
+    MUTATION_START_LEVEL,
+    base_genome,
+    class_label,
+    ensure_genome,
+    is_current_genome,
+    mutate_genome,
+)
 
 
 class Bag:
@@ -85,6 +93,17 @@ class Player:
         self.jump_force = jump_force # upward velocity applied on jump
         self.gravity = gravity # downward acceleration (units/sec²)
         self.level = 0
+        try:
+            mutation_level = int(config.get("hero_mutation_from_level", MUTATION_START_LEVEL))
+        except (TypeError, ValueError):
+            mutation_level = MUTATION_START_LEVEL
+        self.hero_mutation_from_level = max(MUTATION_START_LEVEL, mutation_level)
+        try:
+            self.hero_class_switch_chance = float(config.get("hero_class_switch_chance", 0.35))
+        except (TypeError, ValueError):
+            self.hero_class_switch_chance = 0.35
+        self.hero_class_switch_chance = max(0.0, min(1.0, self.hero_class_switch_chance))
+        self.hero_genome = None
         self.life = life
         self.life_max = life_max
         self.mana = mana
@@ -136,7 +155,12 @@ class Player:
             'ammo_right': self.ammo_right,
             'killed_mobs': self.killed_mobs,
             'familiar_name': self.familiar_name,
-            'bag': json.dumps(self.bag.to_dict())
+            'bag': json.dumps(self.bag.to_dict()),
+            'hero_level': int(self.hero_genome.get('level', 1)) if self.hero_genome else 1,
+            'hero_seed': self.hero_genome.get('seed') if self.hero_genome else None,
+            'hero_name': self.hero_genome.get('style', '') if self.hero_genome else '',
+            'hero_player_name': self.name if self.hero_genome else None,
+            'hero_genome': json.dumps(self.hero_genome, sort_keys=True) if self.hero_genome else None,
         }
         self.serializer.save_player(data)
 
@@ -160,8 +184,114 @@ class Player:
             bag_data = json.loads(bag_json)
             bag_data['player'] = self
             self.bag = Bag.from_dict(bag_data)
+
+            hero_json = data.get('hero_genome')
+            hero_owner = data.get('hero_player_name')
+            # The mirrored genome belongs to the last local user; ignore it if
+            # the configured login name changed so every user starts fresh.
+            if hero_json and (not hero_owner or hero_owner == self.name):
+                try:
+                    stored = json.loads(hero_json)
+                except (TypeError, ValueError) as err:
+                    logging.error(f"Failed to load hero model: {err}")
+                    stored = None
+                # Older decorative genomes are discarded and rebuilt with the
+                # anatomy-driven format.
+                if is_current_genome(stored):
+                    self.hero_genome = ensure_genome(stored, self.name)
+                else:
+                    self.hero_genome = None
         self.grounded = True
         self.vertical_velocity = 0.0
+
+    # ------------------------------------------------------------------
+    # Procedural hero mutation
+    # ------------------------------------------------------------------
+    @property
+    def hero_style(self):
+        """Name of the current procedurally generated hero style."""
+        if self.hero_genome:
+            return self.hero_genome.get('style', 'Base')
+        return 'Base'
+
+    @property
+    def hero_class(self):
+        if self.hero_genome:
+            return self.hero_genome.get('class_label') or class_label(self.hero_genome)
+        return 'Humanoid'
+
+    def _apply_hero_genome(self):
+        if self.model is not None and hasattr(self.model, 'set_genome') and self.hero_genome:
+            self.model.set_genome(self.hero_genome)
+
+    def sync_hero_model(self):
+        """Restore (or reconstruct) the hero style matching the current level.
+
+        Called after the model is attached to the player.  Saved levels are
+        loaded from SQLite; if the player levelled up while the database was
+        unavailable, every missing level is re-generated and persisted so the
+        evolution history stays complete.
+        """
+        threshold = self.hero_mutation_from_level
+        if self.level < threshold:
+            self.hero_genome = base_genome(self.name, self.level)
+            self._apply_hero_genome()
+            return self.hero_genome
+
+        exact = self.serializer.load_hero_model(self.name, self.level)
+        if exact and is_current_genome(exact.get('genome')):
+            self.hero_genome = ensure_genome(exact['genome'], self.name, self.level)
+            self._apply_hero_genome()
+            return self.hero_genome
+
+        # The player row also mirrors the latest genome; use it if the
+        # dedicated history row is missing and repair the history table.
+        if (self.hero_genome and is_current_genome(self.hero_genome)
+                and int(self.hero_genome.get('level', 0)) == self.level):
+            self.hero_genome = ensure_genome(self.hero_genome, self.name, self.level)
+            self.serializer.save_hero_model(self.name, self.level, self.hero_genome,
+                                            player_id=self.plid)
+            self._apply_hero_genome()
+            return self.hero_genome
+
+        latest = self.serializer.load_latest_hero_model(self.name, self.level)
+        if (latest and int(latest['level']) >= threshold
+                and is_current_genome(latest.get('genome'))):
+            genome = ensure_genome(latest['genome'], self.name, latest['level'])
+            start_level = int(latest['level']) + 1
+        else:
+            genome = None
+            start_level = threshold
+
+        created = False
+        for level in range(start_level, self.level + 1):
+            genome = mutate_genome(genome, self.name, level, player_id=self.plid,
+                                   class_switch_chance=self.hero_class_switch_chance)
+            self.serializer.save_hero_model(self.name, level, genome, player_id=self.plid)
+            created = True
+        if genome is None:  # defensive fallback; threshold should prevent this
+            genome = mutate_genome(None, self.name, self.level, player_id=self.plid,
+                                   class_switch_chance=self.hero_class_switch_chance)
+            self.serializer.save_hero_model(self.name, self.level, genome, player_id=self.plid)
+            created = True
+
+        self.hero_genome = genome
+        if created:
+            logging.info(f"Hero model synced to level {self.level}: {self.hero_style}")
+        self._apply_hero_genome()
+        return self.hero_genome
+
+    def evolve_hero(self):
+        """Create, persist and display a new unique model for the new level."""
+        if self.level < self.hero_mutation_from_level:
+            return None
+        genome = mutate_genome(self.hero_genome, self.name, self.level, player_id=self.plid,
+                               class_switch_chance=self.hero_class_switch_chance)
+        self.hero_genome = genome
+        self.serializer.save_hero_model(self.name, self.level, genome, player_id=self.plid)
+        self._apply_hero_genome()
+        logging.info(f"Hero mutated at level {self.level}: {self.hero_style} ({self.hero_class})")
+        return genome
 
     def set_weapon(self, weapon, hand='right'):
         self.model.change_model_weapon(weapon, hand)
@@ -215,7 +345,9 @@ class Player:
                 self.sound_level_up.play()
             self.level += 1
             self.serializer.update('player', ('level', 'killed_mobs'), (self.level, self.killed_mobs))
-            if self.level > 1:# start from this level camera.rotate_only_horizontal = False
+            if self.level >= self.hero_mutation_from_level:
+                self.evolve_hero()
+            if self.level > 1 and callable(self.change_rotation_handler):# start from this level camera.rotate_only_horizontal = False
                 self.change_rotation_handler(False)
 
     def set_mob_manager(self, mob_manager):
@@ -223,6 +355,8 @@ class Player:
 
     def set_model(self, model):
         self.model = model
+        if model is not None:
+            self.sync_hero_model()
 
     def draw(self, view, proj, light_dir, light_intensity):
         self.model.draw((self.position[0], self.position[1] - self.height, self.position[2]), self.yaw, view, proj, light_dir, light_intensity)

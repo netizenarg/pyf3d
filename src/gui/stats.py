@@ -116,7 +116,10 @@ class StatsPanel:
         self.cells[1][3] = f"Kills: {self.player.killed_mobs}"
 
         self.cells[2][0] = f'{self.player.name} ({self.player.get_id()})'
-        self.cells[2][1] = self.player.familiar_name
+        hero_style = getattr(self.player, 'hero_style', '')
+        hero_class = getattr(self.player, 'hero_class', '')
+        hero_line = f"{hero_class}: {hero_style}" if hero_class else hero_style
+        self.cells[2][1] = ' '.join(part for part in (self.player.familiar_name, hero_line) if part)
         self.cells[2][2] = f"Auto: {'ON' if auto_play else 'OFF'}"
         self.cells[2][3] = f"AI: {ai_status}" if ai_status else ""
 

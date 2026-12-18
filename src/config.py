@@ -69,6 +69,8 @@ class Config:
         "jump_force": 8.0,
         "gravity": 20.0,
         "player_height": 1.5,
+        "hero_mutation_from_level": 2,   # base hero below this level, mutated 3D model from here
+        "hero_class_switch_chance": 0.35,  # probability of changing anatomy class on level-up
         "auto_play": False,
         "ai_profile": "professional",   # casual | assisted | professional | inhuman
         "ai_scan_range": 60.0,

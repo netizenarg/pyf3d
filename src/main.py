@@ -278,7 +278,7 @@ def run_game():
     shader_3d = Shader(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC)
     shader_crosshair = Shader(CROSSHAIR_VERT_SRC, CROSSHAIR_FRAG_SRC)
 
-    player_model = PlayerModel(shader_3d)
+    player_model = PlayerModel()
     player.set_model(player_model)
 
     camera = Camera(player=player, mode=camera_mode,

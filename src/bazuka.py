@@ -78,6 +78,8 @@ class BazukaAmmo(Ammo):
 
 
 class Bazuka(Weapon, Loot):
+    loot_kind = 'weapon'
+
     def __init__(self, player=None, position=[0.0, 0.0, 0.0]):
         #if player is not None:
         Weapon.__init__(self, player)
@@ -172,6 +174,7 @@ class Bazuka(Weapon, Loot):
         obj.name = data.get('name', 'bazuka')
         obj.offset = numpy.array(data.get('offset', [0.3, -0.2, 0.5]))
         obj.size = data.get('size', 0.5)
+        obj.stop_lifetime()
         return obj
 
     def to_dict(self):

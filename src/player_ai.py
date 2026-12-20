@@ -205,7 +205,7 @@ class PlayerAI:
 
     def __init__(self, player, camera, mob_manager, health_manager, loot_manager,
                  weapon=None, enabled=False, house_manager=None, config=None,
-                 terrain_func=None):
+                 terrain_func=None, wall_manager=None):
         self.player = player
         self.camera = camera
         self.mob_manager = mob_manager
@@ -213,6 +213,7 @@ class PlayerAI:
         self.loot_manager = loot_manager
         self.weapon = weapon
         self.house_manager = house_manager
+        self.wall_manager = wall_manager
         self._terrain_func = terrain_func
         self._config = config or {}
 
@@ -706,7 +707,9 @@ class PlayerAI:
         for item in list(getattr(self.loot_manager, "loot_items", ())):
             if getattr(item, "collected", False) or self._is_blacklisted(item, now):
                 continue
-            if not hasattr(item, "restore_value"):
+            if getattr(item, "loot_kind", "") == "mana":
+                continue
+            if not hasattr(item, "restore_value") or float(getattr(item, "restore_value", 0)) <= 0:
                 continue
             position = self._item_position(item)
             if position is None:
@@ -736,7 +739,9 @@ class PlayerAI:
             if self._is_blacklisted(item, now):
                 continue
             name = getattr(item, "name", None)
-            if name not in ("gun", "bazuka"):
+            if name not in ("gun", "bazuka", "power"):
+                continue
+            if getattr(item, "support_only", False):
                 continue
             if name in bag_weapons:          # duplicate, cannot be picked up
                 continue
@@ -907,7 +912,7 @@ class PlayerAI:
                    angular_radius * self.profile.fire_cone_scale)
 
     def _try_shoot(self, hand, weapon, target, now):
-        if weapon is None:
+        if weapon is None or getattr(weapon, "support_only", False):
             return
         cooldown = max(0.0, float(getattr(weapon, "cooldown", 0.0)))
         if now - float(getattr(weapon, "last_shot_time", 0.0)) < cooldown:
@@ -1032,6 +1037,17 @@ class PlayerAI:
             height = self._terrain_height(from_x, from_z) + player_height
             if self.house_manager.collides_with_point((to_x, height, to_z)):
                 return True
+        if self.wall_manager is not None:
+            player_height = float(getattr(self.player, "height", 1.5))
+            checker = getattr(self.wall_manager, "collides_with_body", None)
+            if callable(checker):
+                ground = self._terrain_height(to_x, to_z)
+                if checker(to_x, to_z, ground, player_height, 0.5):
+                    return True
+            else:
+                height = self._terrain_height(from_x, from_z) + player_height
+                if self.wall_manager.collides_with_point((to_x, height, to_z)):
+                    return True
         if self._terrain_func is not None:
             start = self._terrain_height(from_x, from_z)
             end = self._terrain_height(to_x, to_z)
@@ -1088,7 +1104,8 @@ class PlayerAI:
 
     def _equip_best_weapons(self, force=False):
         bag = getattr(self.player, "bag", None)
-        weapons = list(getattr(bag, "weapons", {}).values()) if bag is not None else []
+        weapons = [weapon for weapon in getattr(bag, "weapons", {}).values()
+                   if not getattr(weapon, "support_only", False)]
         if not weapons:
             return
         weapons.sort(key=self._weapon_score, reverse=True)

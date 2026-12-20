@@ -265,6 +265,17 @@ class TreeManager:
         self.shader = Shader(TREE_VERTEX_SHADER_SRC, TREE_FRAGMENT_SHADER_SRC)
         self.trees = {}
         self.loaded_chunks = set()
+        # Optional: skip trees whose spot is already covered by a saved wall.
+        self.wall_manager = None
+
+    def _overlaps_any_wall(self, x, z, margin):
+        wall_manager = getattr(self, 'wall_manager', None)
+        if wall_manager is None:
+            return False
+        for wall in getattr(wall_manager, 'walls', ()):
+            if wall.overlaps_footprint(x, z, margin=margin):
+                return True
+        return False
 
     def update(self):
         current_chunks = set(self.chunk_manager.chunks.keys())
@@ -278,7 +289,13 @@ class TreeManager:
             if chunk_key not in self.loaded_chunks:
                 chunk = self.chunk_manager.chunks[chunk_key]
                 trees_list = []
+                kept_data = []
+                removed = False
                 for tree_data in chunk.trees:
+                    margin = max(0.45, float(tree_data.get('foliage_radius', 0.6)))
+                    if self._overlaps_any_wall(tree_data['x'], tree_data['z'], margin):
+                        removed = True
+                        continue
                     tree = Tree(
                         tree_data['x'],
                         tree_data['z'],
@@ -287,6 +304,10 @@ class TreeManager:
                         rotation_y=tree_data.get('rotation_y')
                     )
                     trees_list.append(tree)
+                    kept_data.append(tree_data)
+                if removed:
+                    chunk.trees = kept_data
+                    self._persist_chunk(chunk_key, chunk)
                 self.trees[chunk_key] = trees_list
                 self.loaded_chunks.add(chunk_key)
 
@@ -294,6 +315,51 @@ class TreeManager:
         for trees_list in self.trees.values():
             for tree in trees_list:
                 tree.draw(self.shader, view, projection, light_dir, light_intensity)
+
+    def _persist_chunk(self, chunk_key, chunk):
+        serializer = getattr(self.chunk_manager, 'serializer', None)
+        if serializer is None:
+            return
+        portal_name = chunk.portal.name if getattr(chunk, 'portal', None) else None
+        try:
+            serializer.save_chunk(portal_name, chunk_key[0], chunk_key[1],
+                                  chunk.vertices, chunk.indices,
+                                  chunk.stones, chunk.trees)
+        except Exception:
+            pass
+
+    def remove_in_area(self, wall):
+        """Remove trees whose trunk/foliage touches the wall footprint.
+
+        Both the live objects and the chunk data are filtered so the removal
+        survives a chunk unload/reload.  Returns the number removed.
+        """
+        if wall is None:
+            return 0
+        removed = 0
+        for chunk_key, trees_list in list(self.trees.items()):
+            kept = []
+            changed = False
+            for tree in trees_list:
+                margin = max(0.45, float(getattr(tree, 'foliage_radius', 0.6)))
+                if wall.overlaps_footprint(tree.base_x, tree.base_z, margin=margin):
+                    removed += 1
+                    changed = True
+                else:
+                    kept.append(tree)
+            if not changed:
+                continue
+            self.trees[chunk_key] = kept
+            chunk = self.chunk_manager.chunks.get(chunk_key) if self.chunk_manager else None
+            if chunk is not None:
+                chunk.trees = [
+                    data for data in chunk.trees
+                    if not wall.overlaps_footprint(
+                        data.get('x', 0.0), data.get('z', 0.0),
+                        margin=max(0.45, float(data.get('foliage_radius', 0.6))))
+                ]
+                self._persist_chunk(chunk_key, chunk)
+        return removed
 
     def shutdown(self):
         self.trees.clear()

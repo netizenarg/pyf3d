@@ -169,6 +169,10 @@ class HealthModel:
 
 class Health:
     """Health pickup that rotates and bobs above terrain."""
+    #: Health boxes are the only drops that leave a beauty item when their
+    #: ground lifetime runs out (see Loot.on_expire / LootManager.update).
+    beauty_remains = True
+
     def __init__(self, position, chunk_cx, chunk_cz):
         self.position = numpy.array(position, dtype=float)
         self.chunk_cx = chunk_cx
@@ -187,8 +191,12 @@ class Health:
         self.bob_offset = math.sin(elapsed_time * 2.0) * 0.15
 
     def get_world_position(self):
-        """Return position with vertical bob offset."""
-        return self.position + numpy.array([0.0, self.bob_offset, 0.0])
+        """Return position with vertical bob and expiry-damage shake."""
+        pos = self.position + numpy.array([0.0, self.bob_offset, 0.0])
+        shake = getattr(self, 'shake_offset', None)
+        if shake is not None:
+            pos = pos + shake
+        return pos
 
     def to_dict(self):
         return {
@@ -233,6 +241,8 @@ class BigHealthModel(HealthModel):
 
 
 class BigHealth(Health, Loot):
+    loot_kind = 'health'
+
     def __init__(self, position, chunk_cx=0, chunk_cz=0):
         Health.__init__(self, position, chunk_cx, chunk_cz)
         Loot.__init__(self, position)
@@ -280,6 +290,25 @@ class HealthManager:
         self.pending_items = {}
         self.elapsed_time = 0.0
         self.health_model = HealthModel(Shader(HEALTH_VERTEX_SHADER_SRC, HEALTH_FRAGMENT_SHADER_SRC))
+        # Optional: drop health boxes that would appear inside a saved wall.
+        self.wall_manager = None
+
+    def _overlaps_wall(self, item):
+        wall_manager = getattr(self, 'wall_manager', None)
+        if wall_manager is None or item is None:
+            return False
+        try:
+            if hasattr(item, 'get_world_position'):
+                position = item.get_world_position()
+            else:
+                position = item.position
+            margin = max(0.35, float(getattr(item, 'size', 0.8)) * 0.5)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        for wall in getattr(wall_manager, 'walls', ()):
+            if wall.overlaps_footprint(position[0], position[2], margin=margin):
+                return True
+        return False
 
     def _generate_for_chunk(self, cx, cz):
         """Create a health at a random location within chunk."""
@@ -324,7 +353,16 @@ class HealthManager:
         for chunk_key in current_chunks: # Load new chunks
             if chunk_key not in self.loaded_chunks:
                 item = self._load_for_chunk(chunk_key[0], chunk_key[1])
-                self.active_items[chunk_key] = item
+                if self._overlaps_wall(item):
+                    # A restored wall already occupies this spot: delete the
+                    # box instead of letting it appear inside the slab.
+                    self.pending_items[chunk_key] = None
+                    try:
+                        self.serializer.save_health(chunk_key[0], chunk_key[1], None)
+                    except Exception:
+                        pass
+                else:
+                    self.active_items[chunk_key] = item
                 self.loaded_chunks.add(chunk_key)
         # Update animations and check player collision
         player_pos = numpy.array(self.player.position)
@@ -354,6 +392,33 @@ class HealthManager:
                         self._collect_item(item, chunk_key)
                         continue
         self.prev_player_pos = player_pos
+
+    def remove_in_area(self, wall):
+        """Remove health boxes whose spot is covered by a newly built wall."""
+        if wall is None:
+            return 0
+        removed = 0
+        for chunk_key, item in list(self.active_items.items()):
+            if item is None:
+                continue
+            try:
+                if hasattr(item, 'get_world_position'):
+                    position = item.get_world_position()
+                else:
+                    position = item.position
+            except (AttributeError, TypeError, ValueError):
+                continue
+            margin = max(0.35, float(getattr(item, 'size', 0.8)) * 0.5)
+            if not wall.overlaps_footprint(position[0], position[2], margin=margin):
+                continue
+            self.active_items.pop(chunk_key, None)
+            self.pending_items[chunk_key] = None
+            try:
+                self.serializer.save_health(chunk_key[0], chunk_key[1], None)
+            except Exception:
+                pass
+            removed += 1
+        return removed
 
     def draw(self, view, projection, light_dir, light_intensity):
         """Draw all active items."""

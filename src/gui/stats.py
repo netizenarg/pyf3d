@@ -20,7 +20,7 @@ class StatsPanel:
         self.padding = 10
         self.cell_padding = 8
         self.row_height = self.char_size + self.cell_padding * 2
-        self.rows = 3
+        self.rows = 4
         self.cols = 4
 
         # Table content – rows x columns
@@ -104,7 +104,7 @@ class StatsPanel:
         self.auto_play = auto_play
         self.ai_status = ai_status
 
-        # Build table content (3 rows x 4 columns)
+        # Build table content (4 rows x 4 columns)
         self.cells[0][0] = f"Level: {self.player.level}"
         self.cells[0][1] = f"Pos: ({self.player.position[0]:.1f}, {self.player.position[1]:.1f}, {self.player.position[2]:.1f})"
         self.cells[0][2] = f"Speed: {self.player.speed:.1f}"
@@ -122,6 +122,21 @@ class StatsPanel:
         self.cells[2][1] = ' '.join(part for part in (self.player.familiar_name, hero_line) if part)
         self.cells[2][2] = f"Auto: {'ON' if auto_play else 'OFF'}"
         self.cells[2][3] = f"AI: {ai_status}" if ai_status else ""
+
+        # Building skill / wall status.
+        unlock_level = getattr(self.player, 'building_unlock_level', 30)
+        if getattr(self.player, 'building_skill', False):
+            self.cells[3][0] = f"Build: READY (Lv {self.player.building_level})"
+        elif self.player.get_building_weapon() is not None:
+            self.cells[3][0] = f"Build: need level {unlock_level}"
+        elif self.player.level >= unlock_level:
+            self.cells[3][0] = "Build: kill an elite"
+        else:
+            self.cells[3][0] = f"Build: locked (lv {unlock_level})"
+        wall_manager = getattr(self.player, 'wall_manager', None)
+        self.cells[3][1] = f"Walls: {len(wall_manager.walls)}" if wall_manager else ""
+        self.cells[3][2] = "B: equip builder" if getattr(self.player, 'building_skill', False) else ""
+        self.cells[3][3] = ""
 
     def draw(self):
         if not self.enabled:

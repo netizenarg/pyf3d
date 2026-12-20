@@ -99,14 +99,49 @@ class BaseAmmo:
             self.sound_hit = Hit()
             self.sound_damage = Damage()
 
-    def update(self, dt):
+    def update(self, dt, world=None):
         if not self.active:
             return
+        start = self.position.copy()
         step = self.direction * self.speed * dt
         self.position += step
         self.traveled += self.speed * dt
         if self.traveled >= self.distance:
             self.active = False
+            return
+        # Built walls are solid for projectiles too.  Combat projectiles also
+        # damage/crack the wall they hit.
+        if world is not None:
+            hit_handler = getattr(world, 'projectile_wall_hit', None)
+            if callable(hit_handler):
+                try:
+                    hit = hit_handler(start, self.position, self.radius)
+                except (TypeError, ValueError):
+                    hit = None
+                if hit is not None:
+                    wall, impact_point = hit
+                    self.position = numpy.asarray(impact_point, dtype=float).copy()
+                    damager = getattr(world, 'damage_wall', None)
+                    if callable(damager):
+                        try:
+                            damager(wall, self.position, self.damage)
+                        except (TypeError, ValueError):
+                            pass
+                    self.active = False
+                    return
+            else:
+                blocked = False
+                try:
+                    checker = getattr(world, 'segment_blocked', None)
+                    if callable(checker):
+                        blocked = checker(start, self.position, self.radius)
+                    elif hasattr(world, 'collides_with_point'):
+                        blocked = world.collides_with_point(self.position, self.radius)
+                except (TypeError, ValueError):
+                    blocked = False
+                if blocked:
+                    self.position = start
+                    self.active = False
 
     def get_collision_sphere(self):
         return (self.position, self.size)
@@ -132,8 +167,10 @@ class BaseAmmo:
 class Ammo(BaseAmmo):
     """Projectile that flies forward, collides with mobs, then disappears."""
 
-    def __init__(self, position, direction, speed=30.0, distance=40.0, damage=25, radius=0.1, empty_sounds=False):
-        shader = Shader(AMMO_VERTEX_SHADER_SRC, AMMO_FRAGMENT_SHADER_SRC)
+    def __init__(self, position, direction, speed=30.0, distance=40.0, damage=25,
+                 radius=0.1, empty_sounds=False, shader=None):
+        if shader is None:
+            shader = Shader(AMMO_VERTEX_SHADER_SRC, AMMO_FRAGMENT_SHADER_SRC)
         super().__init__(position, direction, speed, distance, damage, radius, shader, empty_sounds)
 
     @staticmethod

@@ -54,6 +54,7 @@ from stones import StoneManager
 from trees import TreeManager
 from portal import PortalManager
 from house import HouseManager
+from building import WallManager
 from target import Target
 from sky import Sky
 from health import HealthManager
@@ -263,17 +264,36 @@ def run_game():
         house_probability=house_probability
     )
 
+    building_manager = WallManager(player, house_manager=house_manager, config=config)
+    player.wall_manager = building_manager
+    # Let decorative managers skip objects that already sit inside a saved wall.
+    tree_manager.wall_manager = building_manager
+    stone_manager.wall_manager = building_manager
+
     health_manager = HealthManager(player, chunk_manager,
                                 chunk_size=chunk_size, spacing=terrain_spacing)
+    health_manager.wall_manager = building_manager
 
-    loot_manager = LootManager()
+    loot_manager = LootManager(lifetime=config.get("loot_lifetime", 180.0))
 
     mob_manager = MobManager(player, chunk_manager,
                              chunk_size=chunk_size,
                              spacing=terrain_spacing,
                              loot_manager=loot_manager,
-                             house_manager=house_manager)
+                             house_manager=house_manager,
+                             building_manager=building_manager)
     player.set_mob_manager(mob_manager)
+
+    # A newly built wall clears its footprint: trees, rocks, pickups and
+    # decorations are removed, and any player/mob inside is pushed out.
+    building_manager.set_world_managers(
+        tree_manager=tree_manager,
+        stone_manager=stone_manager,
+        health_manager=health_manager,
+        loot_manager=loot_manager,
+        mob_manager=mob_manager,
+        remote_players_getter=lambda: remote_players,
+    )
 
     shader_3d = Shader(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC)
     shader_crosshair = Shader(CROSSHAIR_VERT_SRC, CROSSHAIR_FRAG_SRC)
@@ -284,7 +304,8 @@ def run_game():
     camera = Camera(player=player, mode=camera_mode,
                     mouse_sensitivity=mouse_sensitivity,
                     movement_speed=movement_speed,
-                    house_manager=house_manager)
+                    house_manager=house_manager,
+                    wall_manager=building_manager)
 
     def change_rotation_handler(value):
         camera.rotate_only_horizontal = value
@@ -318,7 +339,7 @@ def run_game():
 
     player_ai = PlayerAI(player, camera, mob_manager, health_manager, loot_manager, weapon,
                          auto_play, house_manager=house_manager, config=config,
-                         terrain_func=get_height)
+                         terrain_func=get_height, wall_manager=building_manager)
     player_ai.set_ammo_list(ammo_list)
 
     chat_box = ChatBox(screen.width, screen.height, network_client, config.get("show_chat", True))
@@ -391,6 +412,18 @@ def run_game():
                     dialog_portals.close()
                 else:
                     dialog_portals.open()
+            elif key == glfw.KEY_B: # equip the rare building weapon
+                if player.equip_building_weapon():
+                    logging.info("Building weapon equipped")
+                else:
+                    unlock_level = getattr(player, 'building_unlock_level', 30)
+                    if player.get_building_weapon() is None:
+                        message = f"Building skill: level {unlock_level} + rare elite drop required"
+                    else:
+                        message = f"Building skill unlocks at level {unlock_level}"
+                    logging.info(message)
+                    if player.chat_box is not None:
+                        player.chat_box.add_message("SYSTEM", message)
             elif key == glfw.KEY_F9: # dialog settings
                 dialog_settings.active = not dialog_settings.active
                 if dialog_settings.active:
@@ -539,17 +572,22 @@ def run_game():
         tree_manager.update()
         portal_manager.update(dt)
         house_manager.update()
+        building_manager.update(dt)
         health_manager.update(dt)
         mob_manager.update(dt)
         loot_manager.update(player, dt)
+        building_manager.clear_restored_areas()
         sky.update(dt)
         light_dir, light_intensity = sky.get_combined_light()
 
         # Update ammo
         for ammo in ammo_list[:]:
-            ammo.update(dt)
+            ammo.update(dt, world=building_manager)
             if not ammo.active:
                 ammo_list.remove(ammo)
+                continue
+            # The building projectile only interacts with the world.
+            if getattr(ammo, 'skips_mob_collision', False):
                 continue
             # Use spatial grid for collision
             nearby_mobs = mob_manager.get_nearby_mobs(ammo.position, ammo.distance + 0.5)
@@ -671,6 +709,10 @@ def run_game():
         for ammo in ammo_list:
             ammo.draw(view, proj)
 
+        # Semi-transparent brick walls are drawn after the opaque scene so
+        # their blending works against terrain, houses, mobs and the hero.
+        building_manager.draw(view, proj, light_dir, light_intensity, camera.position)
+
         glDepthMask(GL_FALSE)
         for rp in remote_players.values():
             health_percent = rp.health / rp.max_health
@@ -719,6 +761,9 @@ def run_game():
                     center = (house.base_x, get_height(house.base_x, house.base_z) + 0.8, house.base_z)
                     size = 1.5 * house.scale
                     bounding_box.draw(center, (size, size * 1.5, size), view, proj, (0.5, 0.2, 0.8))
+            for wall in building_manager.walls:
+                bounding_box.draw(wall.center, (wall.width, wall.height, wall.thickness),
+                                  view, proj, (0.2, 0.9, 1.0))
 
         # Crosshair
         glDisable(GL_DEPTH_TEST)
@@ -753,6 +798,7 @@ def run_game():
     stone_manager.shutdown()
     tree_manager.shutdown()
     house_manager.shutdown()
+    building_manager.shutdown()
     mob_manager.shutdown()
     health_manager.shutdown()
     chunk_manager.shutdown()

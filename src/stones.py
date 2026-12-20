@@ -134,6 +134,17 @@ class StoneManager:
         self.shader = Shader(STONE_VERTEX_SHADER, STONE_FRAGMENT_SHADER)
         self.stones = {}
         self.loaded_chunks = set()
+        # Optional: skip rocks whose spot is already covered by a saved wall.
+        self.wall_manager = None
+
+    def _overlaps_any_wall(self, x, z, margin):
+        wall_manager = getattr(self, 'wall_manager', None)
+        if wall_manager is None:
+            return False
+        for wall in getattr(wall_manager, 'walls', ()):
+            if wall.overlaps_footprint(x, z, margin=margin):
+                return True
+        return False
 
     def update(self):
         current_chunks = set(self.chunk_manager.chunks.keys())
@@ -147,13 +158,22 @@ class StoneManager:
             if chunk_key not in self.loaded_chunks:
                 chunk = self.chunk_manager.chunks[chunk_key]
                 stones_list = []
+                kept_data = []
+                removed = False
                 for stone_data in chunk.stones:
+                    if self._overlaps_any_wall(stone_data['x'], stone_data['z'], 0.9):
+                        removed = True
+                        continue
                     stone = Stone(
                         stone_data['x'],
                         stone_data['z'],
                         rotation_y=stone_data.get('rotation_y')
                     )
                     stones_list.append(stone)
+                    kept_data.append(stone_data)
+                if removed:
+                    chunk.stones = kept_data
+                    self._persist_chunk(chunk_key, chunk)
                 self.stones[chunk_key] = stones_list
                 self.loaded_chunks.add(chunk_key)
 
@@ -161,6 +181,50 @@ class StoneManager:
         for stones_list in self.stones.values():
             for stone in stones_list:
                 stone.draw(self.shader, view, projection)
+
+    def _persist_chunk(self, chunk_key, chunk):
+        serializer = getattr(self.chunk_manager, 'serializer', None)
+        if serializer is None:
+            return
+        portal_name = chunk.portal.name if getattr(chunk, 'portal', None) else None
+        try:
+            serializer.save_chunk(portal_name, chunk_key[0], chunk_key[1],
+                                  chunk.vertices, chunk.indices,
+                                  chunk.stones, chunk.trees)
+        except Exception:
+            pass
+
+    def remove_in_area(self, wall):
+        """Remove rocks whose body touches the wall footprint."""
+        if wall is None:
+            return 0
+        removed = 0
+        for chunk_key, stones_list in list(self.stones.items()):
+            kept = []
+            changed = False
+            for stone in stones_list:
+                scale = max(float(getattr(stone, 'scale_x', 1.0)),
+                            float(getattr(stone, 'scale_z', 1.0)))
+                margin = max(0.45, scale * 0.55)
+                if wall.overlaps_footprint(stone.base_x, stone.base_z, margin=margin):
+                    removed += 1
+                    changed = True
+                else:
+                    kept.append(stone)
+            if not changed:
+                continue
+            self.stones[chunk_key] = kept
+            chunk = self.chunk_manager.chunks.get(chunk_key) if self.chunk_manager else None
+            if chunk is not None:
+                # Stone dimensions are regenerated at load time, so use the
+                # largest possible scale when filtering the persisted data.
+                chunk.stones = [
+                    data for data in chunk.stones
+                    if not wall.overlaps_footprint(
+                        data.get('x', 0.0), data.get('z', 0.0), margin=0.9)
+                ]
+                self._persist_chunk(chunk_key, chunk)
+        return removed
 
     def shutdown(self):
         self.stones.clear()

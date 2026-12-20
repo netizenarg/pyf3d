@@ -7,6 +7,7 @@ in your linux console start command
 
 ## view
 ![image](./pyf3d.gif "screen")
+![image](./pyf3d_auto.gif "screen auto")
 
 ## lite description
 The project's core philosophy is minimal dependencies and the absence of assets.
@@ -19,13 +20,285 @@ W-A-S-D movings;
 V (switch camera mode);
 SPACE jump;
 LEFT (RIGHT) CTRL + NUMKEY(0-9) change weapons on hands;
+B equip the rare building weapon once the building skill is unlocked;
 F3 show/hide bounding boxes;
 F4 auto-play mode;
 F5 dialog with portals;
+F6 save a screenshot (screenshots/YYYYMMDDHHMMSS.png);
+F7 start/stop gameplay video recording (streamings/YYYYMMDDHHMMSS.mp4);
 F9 menu settings (full edit in config.json);
 F10 compass;
 F11 stats panel;
 F12 fps.
+
+## screenshots and video (F6/F7)
+F6 saves the current frame (scene and interface) as a PNG image into the
+directory configured by `screenshots_dir`, using the local timestamp as the
+file name. F7 starts recording the current gameplay to an MP4 video in
+`streamings_dir` and pressing F7 again stops and finalizes it. Video files are
+recorded at 30 fps; if the game runs slower, frames are repeated so playback
+stays in real time. While recording is active, a small semi-transparent red
+dot is shown in the lower-left corner of the screen.
+
+Video encoding uses the `ffmpeg` executable from `PATH` with `libx264` and
+`yuv420p`; install ffmpeg to use F7. Screenshots are encoded in-process and do
+not need external tools. Relative paths are resolved against the game's
+working directory (`src/` when using `run.sh`).
+
+`ffmpeg_path` can be an executable name or an absolute/relative path
+(`~` and environment variables are expanded). `ffmpeg_params` is an optional
+list of extra ffmpeg arguments, or a shell-like string, inserted after the
+default encoding options and before the output file path; later options can
+override defaults such as `-preset` or `-crf`. For example:
+
+```json
+"ffmpeg_path": "/usr/bin/ffmpeg",
+"ffmpeg_params": ["-preset", "fast", "-crf", "20"]
+```
+
+| key | default | description |
+| --- | --- | --- |
+| `screenshots_dir` | `screenshots` | directory for F6 PNG screenshots |
+| `streamings_dir` | `streamings` | directory for F7 MP4 recordings |
+| `ffmpeg_path` | `ffmpeg` | ffmpeg executable path or name for F7 |
+| `ffmpeg_params` | `[]` | extra ffmpeg arguments (list or string) |
+
+The capture helpers live in `src/capture.py`.
+
+## hero mutation
+The hero starts as the original **angular humanoid** (levels 0-1). From level 2
+onward every level-up reshapes the model itself instead of adding floating
+decorations:
+
+* box limbs become smooth, tapered capsules with visible joints,
+* the torso becomes a lathed volume with hips, waist, chest and shoulders,
+* the head is reshaped and a **face** is sculpted: eyes, brows, nose, mouth,
+  ears and teeth, plus class-specific muzzles, beaks, fangs and crests,
+* the body plan can switch between five anatomical classes:
+  **humanoid**, **beast** (quadruped), **aquatic** (merfolk tail),
+  **flying** (winged arms and talons) and **golem** (rounded stone masses).
+
+### refinement
+Every level from 2 onward strictly increases the hero's `refinement`, and the
+shape responds to it: limbs gain more segments, proportions converge on the
+class silhouette and per-character deviations shrink. Refinement depends only
+on the level, so a random class switch changes the anatomy but never resets
+the polish or makes an already evolved hero less refined.
+
+Mutations are deterministic for the current user and level. Every level is
+guaranteed to change the geometry fingerprint. No aura, floating orbs, capes,
+banners, gems or runes are attached to the model.
+
+### per-character variation
+A class is never cloned exactly. Each character has a stable seeded variation
+inside narrow limits, applied even when the class is explicitly locked:
+height, build, head size, ears, nose, eyes, mouth, tooth size, tail/wing size,
+the number of teeth and the palette. Two heroes of the same class and level
+therefore differ slightly, but always stay close enough to their class targets
+to remain recognisable.
+
+### locking a class (`player_genome_description`)
+Set `player_genome_description` in `config.json` to lock the hero's class. With a value set,
+`hero_class_switch_chance` is ignored and the class remains fixed:
+
+```json
+"player_genome_description": "beast"
+```
+
+The value can also be a description. It is mapped to an existing class when
+the description names one, otherwise a new class genome is created
+deterministically and stored:
+
+```json
+"player_genome_description": "a tall frost dragon with big ears, four teeth and long tail"
+```
+
+Examples of recognised traits: tall/short/huge, muscular/slim, big/small eyes,
+ears, nose or mouth, number of teeth/fangs, horns/antlers, wings, tails, fins,
+claws, beaks, muzzles, hair styles and colour words. Custom definitions live in
+the `hero_classes` table in the local SQLite database (`class_key` plus the
+normalised description key), so the same description always resolves to the
+same genome. `Player.set_player_genome_description()` can change the lock at
+runtime.
+
+The genome is stored as JSON in the local SQLite database (`player.hero_genome`
+and one row per level in `player_heroes`). On the next start the newest saved
+model is restored; missing levels are regenerated and saved. Legacy v2 genomes
+are upgraded in memory, while older decorative v1 genomes are discarded and
+rebuilt.
+
+Configuration in `config.json`:
+
+| key | default | description |
+| --- | --- | --- |
+| `hero_mutation_from_level` | `2` | first level that mutates the base model (clamped to >= 2) |
+| `hero_class_switch_chance` | `0.35` | chance a level-up switches anatomy class when `player_genome_description` is empty |
+| `player_genome_description` | `""` | locks a class: built-in name or custom class description |
+
+The algorithm and description parser live in `src/player_mutation.py`, the mesh
+builder in `src/player_model.py` and its GLSL in `src/shaders/player_hero_shdr.py`.
+
+## mobs
+Mobs are procedurally generated per chunk, so no model, texture, or audio assets
+are needed. Wraiths are gated behind the existing free-look unlock: they only
+start spawning once the player reaches level 2 (the first 20 kills). After that,
+the spawn type is controlled by `wraith_spawn_chance` in `config.json`
+(default `0.35`). Wraith entries saved in chunks by an older build are filtered
+out on load while the player is still locked, so they cannot appear early.
+
+* **basic** – red quadruped, 30–80 HP, slow melee.
+* **wraith** – floating hooded ghost with a translucent rim-lit model, a
+  pulsing ground aura, spectral sounds and a dissolve death effect. It has
+  60–95 HP, moves faster than a basic mob and strafes while approaching.
+
+* **elite** – level 30+ armoured brute (520+ HP, heavy melee) that starts
+  spawning once the hero reaches level 30. It is the only source of the rare
+  building weapon and always drops one rare item.
+
+The wraith lives in `src/mob_wraith.py`, its GLSL in
+`src/shaders/wraith_shdr.py`, and its generated sounds in
+`src/media/mob_sounds.py`. New mob types can be added by subclassing `Mob`,
+registering the class with `Mob.register_type(...)` and adding a model to
+`MobManager.mob_models`. Elites live in `src/mob_elite.py` with their GLSL in
+`src/shaders/elite_shdr.py`.
+
+## loot lifetime
+Every item dropped by a dead mob (health boxes, weapons, elite drops) carries a
+ground lifetime timer. It starts at `loot_lifetime` seconds (default `180`) and
+counts down while the item lies in the world; during the last 15 seconds the
+item visibly shakes ("damaged"). When the timer reaches zero the drop is
+removed. A health box is replaced at the same spot by one of four random
+procedural decorations:
+
+* **beauty flower** and **beauty mushroom** — static plants placed directly on
+  the terrain surface; they never move;
+* **beauty butterfly** — flies a smooth closed infinity loop around its spawn
+  point, facing along the path tangent with its wings parallel to the ground
+  and beating continuously;
+* **beauty dragonfly** — flies the same kind of closed loop with long,
+  elongated, semi-transparent oval wings that beat twice as fast as the
+  butterfly's.
+
+The lifetime logic lives in `src/loot.py`, the decorative models in
+`src/beauty.py` and their GLSL in `src/shaders/beauty_shdr.py`.
+
+| key | default | description |
+| --- | --- | --- |
+| `loot_lifetime` | `180.0` | seconds a mob drop stays on the ground before expiring |
+
+## building (level 30 + elite drop)
+The hero learns the **building skill** at level 30, but only after picking up
+the unique rare **building weapon** dropped by a dead elite mob. The skill is
+derived from the hero level and the weapon in the bag, so it survives restarts.
+When the hero reaches level 30 without the drop, one elite is spawned near the
+hero so the required item is always reachable. Press `B` to put the builder in
+a hand; `Ctrl+number` still switches weapons.
+
+An elite always drops one of four rare items:
+
+* **power weapon** – fast violet energy rifle with level-scaled damage;
+* **elite health box** – large orange health pickup;
+* **mana box** – blue mana pickup;
+* **rare building weapon** – the only way to learn the building skill. It is
+  guaranteed for the first eligible elite kill, then no longer drops.
+
+The building weapon fires a glowing brick seed. When the projectile touches the
+world (terrain, a house or an existing wall) it vanishes and builds a thick,
+semi-transparent brick wall at the impact point. The wall is a solid obstacle
+for players, mobs and projectiles; movement collision is swept so a laggy frame
+cannot tunnel through a slab, and mobs steer around the wall ends. Player
+collision uses the whole body (feet to head), so a jump cannot slip inside the
+slab; wall tops are walkable platforms and the player can land on them after
+clearing the top edge. Walls persist in SQLite (the oldest wall is recycled
+after `max_walls`).
+
+Picking up the construction tool does not replace the strongest combat weapon.
+It is placed in the weaker of the two combat hands (compared by rank, then
+damage/cooldown); if both hands hold identical weapons it goes to the right
+hand. The `B` key uses the same rule when equipping an already-owned tool.
+
+Combat projectiles can also destroy walls. A hit with enough damage (default
+`wall_destroy_damage = 50`, e.g. bazooka/power weapons) removes the wall in one
+shot. Weaker hits leave a dark crack at the impact point; after
+`wall_crack_hits` (default `5`) such hits the wall is removed. Crack positions
+and hit counts are persisted with the wall.
+
+The wall always appears at the impact point. Before it appears its footprint is
+cleared: any player, mob (including saved/pending mobs) or remote player inside
+the slab is pushed out to the nearest face, and stationary objects in the
+footprint are removed — trees and rocks from both the live managers and their
+chunk data, flowers/mushrooms/butterflies left by expired drops, health boxes,
+and dropped weapons or loot. Existing houses and portals are treated as solid
+world structures rather than removed.
+
+The wall is yawed so its plane is 90 degrees to the horizontal direction of
+the building projectile (equivalently, to the construction weapon's horizontal
+orientation at the moment of firing). Its side faces are always vertical like
+other building walls; the projectile's pitch does not lean them. Its
+bottom-centre point is the exact impact point. The slab is built as a
+subdivided mesh whose bottom edge follows the terrain, so slopes, uneven ground
+and curved hills are followed while the wall keeps a constant height above the
+surface across its whole width. Only the top and bottom surfaces take the
+terrain slope. Brick coordinates are generated in the wall's own basis, so the
+masonry pattern rotates with the wall and never stays aligned to the world
+axes.
+
+Wall size comes from the elite mob that dropped the weapon and from the
+weapon's level (the level is copied from the defeated mob). At weapon level 30:
+
+| axis | formula |
+| --- | --- |
+| width | elite mob width **× 8** |
+| thickness | elite mob thickness |
+| height | elite mob height **× 2** |
+
+Higher-level weapons scale all three axes by `level / 30` (a level 60 weapon
+builds a wall twice as large as a level 30 one). The brick pattern is generated
+entirely in `src/shaders/wall_shdr.py`; the wall, projectile and collision code
+live in `src/building.py`, and the rare drops in `src/elite_loot.py`.
+
+Relevant `config.json` keys:
+
+| key | default | description |
+| --- | --- | --- |
+| `building_unlock_level` | `30` | hero level required for the building skill |
+| `elite_spawn_chance` | `0.30` | elite chance per generated chunk once unlocked |
+| `elite_spawn_min_player_level` | `30` | player level that starts elite spawns |
+| `elite_level_min` | `30` | minimum level of an elite mob |
+| `max_walls` | `32` | maximum simultaneous built walls |
+| `wall_destroy_damage` | `50.0` | projectile damage that destroys a wall in one hit |
+| `wall_crack_hits` | `5` | weaker hits required to crack a wall apart |
+
+## auto-play (F4)
+F4 toggles the autonomous combat agent. It scans for mobs, keeps a locked
+target with line-of-sight checks, leads moving targets by their projectile
+flight time, aims smoothly with a small human-like tracking error and kites
+around its target using an analog movement vector instead of binary WASD
+steps. It also collects health and weapon loot and picks the best weapons
+from the bag.
+
+The agent is configured in the `F9 -> Player -> AI Profile` dropdown or
+in `config.json` (manual edit):
+
+| key | default | description |
+| --- | --- | --- |
+| `ai_profile` | `professional` | `casual`, `assisted`, `professional` or `inhuman` |
+| `ai_scan_range` | `60.0` | mob detection radius |
+| `ai_engage_range` | `45.0` | maximum distance at which a target is taken |
+| `ai_health_range` | `40.0` | maximum distance to a health pickup |
+| `ai_loot_range` | `18.0` | maximum distance to a weapon pickup |
+| `ai_heal_threshold` | `0.70` | heal below this life fraction |
+| `ai_critical_threshold` | `0.35` | retreat below this life fraction |
+
+Profiles only change the aim model: reaction time, turn speed, smoothing,
+residual tracking error and projectile lead accuracy. Large turns are
+rate-limited and split into small per-frame steps (5 degrees by default),
+so the camera visibly rotates instead of jumping when the target changes.
+
+## tests
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## TODO
 network mode (multiplayer) in development.

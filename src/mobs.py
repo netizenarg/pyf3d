@@ -22,6 +22,10 @@ DEFAULT_PLAYER_RADIUS = 0.6
 DEFAULT_MOB_RADIUS = 0.6
 #: The player spawn area is cleared out to this many mob radii.
 SPAWN_CLEAR_RADIUS_MULTIPLIER = 4.0
+#: Hard cap on simultaneously simulated mobs.  Saved chunks can otherwise
+#: accumulate huge duplicate populations and stall the first frame.
+MAX_ACTIVE_MOBS = 30
+GOLDEN_ANGLE = 2.399963229728653
 
 
 def _mob_collision_radius(mob):
@@ -613,10 +617,14 @@ class MobManager:
         # The spawn point stays fixed for the lifetime of this manager even
         # while the player walks around (and the camera/player position moves).
         try:
-            self.spawn_position = numpy.array(player.position, dtype=float)
+                self.spawn_position = numpy.array(player.position, dtype=float)
         except (TypeError, ValueError):
             self.spawn_position = numpy.zeros(3, dtype=float)
         self._spawn_area_cleared = False
+        try:
+            self.max_mobs = max(1, int(self.player.config.get('max_mobs', MAX_ACTIVE_MOBS)))
+        except (AttributeError, TypeError, ValueError):
+            self.max_mobs = MAX_ACTIVE_MOBS
 
         # Mob models, keyed by npc_type.  Importing the wraith/elite modules
         # registers their classes in Mob.MOB_TYPES as a side effect.
@@ -764,7 +772,8 @@ class MobManager:
         return numpy.zeros(3, dtype=float)
 
     @staticmethod
-    def _relocate_mob_away_from_point(mob, point, target_distance, fallback_angle=0.0):
+    def _relocate_mob_away_from_point(mob, point, target_distance, fallback_angle=0.0,
+                                      direction=None):
         """Move a mob to ``target_distance`` horizontally from ``point``.
 
         Returns ``True`` only when the mob was inside that distance and had to
@@ -776,28 +785,66 @@ class MobManager:
         dist = math.hypot(dx, dz)
         if dist >= target_distance:
             return False
-        if dist > 1e-9:
+        if direction is not None:
+            nx, nz = direction
+        elif dist > 1e-9:
             nx, nz = dx / dist, dz / dist
         else:
             nx, nz = math.cos(fallback_angle), math.sin(fallback_angle)
+        length = math.hypot(nx, nz)
+        if length < 1e-9:
+            nx, nz = math.cos(fallback_angle), math.sin(fallback_angle)
+        else:
+            nx, nz = nx / length, nz / length
         mob.position[0] = float(point[0]) + nx * target_distance
         mob.position[2] = float(point[2]) + nz * target_distance
         _place_mob_on_ground(mob)
         return True
 
     def _clear_mobs_near_spawn(self, mobs, spawn=None, radius_multiplier=None):
-        """Instantly relocate mobs inside the spawn area to its outer edge."""
+        """Instantly relocate mobs inside the spawn area to its outer edge.
+
+        Relocated mobs are spread around the ring instead of all being put on
+        top of each other, so a crowded spawn cannot turn into a single stack
+        of overlapping mobs just outside the cleared radius.
+        """
         if radius_multiplier is None:
             radius_multiplier = SPAWN_CLEAR_RADIUS_MULTIPLIER
         if spawn is None:
             spawn = self._get_spawn_position()
         moved = 0
+        occupied = []
         for index, mob in enumerate(mobs):
             radius = _mob_collision_radius(mob)
             clear_distance = radius * float(radius_multiplier)
-            angle = (index * 2.399963229728653) % math.tau
-            if self._relocate_mob_away_from_point(mob, spawn, clear_distance, angle):
+            dx = float(mob.position[0]) - float(spawn[0])
+            dz = float(mob.position[2]) - float(spawn[2])
+            dist = math.hypot(dx, dz)
+            if dist >= clear_distance:
+                continue
+            if dist > 1e-9:
+                angle = math.atan2(dz, dx)
+            else:
+                angle = (index * GOLDEN_ANGLE) % math.tau
+            direction = None
+            for _ in range(16):
+                nx, nz = math.cos(angle), math.sin(angle)
+                tx = float(spawn[0]) + nx * clear_distance
+                tz = float(spawn[2]) + nz * clear_distance
+                conflict = False
+                for ox, oz, other_radius in occupied:
+                    if math.hypot(tx - ox, tz - oz) < (radius + other_radius):
+                        conflict = True
+                        break
+                if not conflict:
+                    direction = (nx, nz)
+                    break
+                angle += GOLDEN_ANGLE
+            if self._relocate_mob_away_from_point(
+                    mob, spawn, clear_distance, angle, direction=direction):
                 moved += 1
+                occupied.append((float(mob.position[0]),
+                                 float(mob.position[2]), radius))
                 phys_size = getattr(self, 'phys_size', None)
                 if phys_size:
                     mob.chunk_cx = int(mob.position[0] // phys_size)
@@ -929,6 +976,48 @@ class MobManager:
             mob.position[2] = float(resolved[2])
             _place_mob_on_ground(mob)
 
+    @staticmethod
+    def _mob_signature_from_data(data):
+        """Stable signature used to find duplicate saved mob records."""
+        try:
+            return (str(data.get('npc_type', 'basic')),
+                    round(float(data.get('pos_x', 0.0)), 2),
+                    round(float(data.get('pos_z', 0.0)), 2))
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _mob_signature(mob):
+        try:
+            return (str(getattr(mob, 'npc_type', 'basic')),
+                    round(float(mob.position[0]), 2),
+                    round(float(mob.position[2]), 2))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return None
+
+    def _dedupe_mob_data(self, mobs_data, existing_mobs=()):
+        """Drop duplicate records before instantiating them.
+
+        Old saves could contain the same mob many times because a mob crossing
+        a chunk border was not always removed from its old chunk.  Those
+        copies caused huge populations in one spot and stalled the game.
+        """
+        seen = set()
+        for mob in existing_mobs:
+            signature = self._mob_signature(mob)
+            if signature is not None:
+                seen.add(signature)
+        unique = []
+        for data in mobs_data:
+            if not isinstance(data, dict):
+                continue
+            signature = self._mob_signature_from_data(data)
+            if signature is None or signature in seen:
+                continue
+            seen.add(signature)
+            unique.append(data)
+        return unique
+
     def _load_mobs_for_chunk(self, cx, cz):
         mobs_data = self.serializer.load_mobs(cx, cz)
         if mobs_data is None:
@@ -937,6 +1026,18 @@ class MobManager:
         if pending:
             mobs_data.extend(pending)
         if mobs_data:
+            existing = []
+            for loaded in getattr(self, 'active_mobs', {}).values():
+                existing.extend(loaded)
+            mobs_data = self._dedupe_mob_data(mobs_data, existing)
+            if not mobs_data:
+                # Every record in this chunk was a duplicate of an already
+                # loaded mob; keep the chunk empty instead of generating a
+                # fresh population just because the cleaned list is empty.
+                return []
+            limit = max(1, int(getattr(self, 'max_mobs', MAX_ACTIVE_MOBS)))
+            if len(mobs_data) > limit:
+                mobs_data = mobs_data[:limit]
             mobs = [Mob.from_dict(d, cx, cz) for d in mobs_data]
             allowed = self._filter_locked_mobs(mobs)
             if allowed:
@@ -1106,16 +1207,19 @@ class MobManager:
                 self.active_mobs[chunk_key] = mobs
                 self.loaded_chunks.add(chunk_key)
         player_pos = numpy.array(self.player.position)
-        # Cap total mobs to 30
+        # Cap the total simulated population.  This also protects the first
+        # frame when an old save contains a huge crowd of mobs at one spot.
+        max_mobs = max(1, int(getattr(self, 'max_mobs', MAX_ACTIVE_MOBS)))
         total_mobs = sum(len(mobs) for mobs in self.active_mobs.values())
-        if total_mobs > 30:
+        if total_mobs > max_mobs:
             chunks_sorted = sorted(self.active_mobs.items(), key=lambda x:
                 (x[0][0] - player_pos[0]//self.phys_size)**2 +
                 (x[0][1] - player_pos[2]//self.phys_size)**2, reverse=True)
             for (cx, cz), mobs in chunks_sorted:
-                if total_mobs <= 30:
+                if total_mobs <= max_mobs:
                     break
-                removed = mobs[:total_mobs-30]
+                excess = total_mobs - max_mobs
+                removed = mobs[:excess]
                 self.active_mobs[(cx, cz)] = mobs[len(removed):]
                 total_mobs = sum(len(m) for m in self.active_mobs.values())
 
@@ -1127,7 +1231,7 @@ class MobManager:
         config = getattr(self.player, 'config', {}) or {}
         play_sounds = config.get('play_sounds', False)
         for chunk_key, mobs in list(self.active_mobs.items()):
-            for i, mob in enumerate(mobs):
+            for mob in mobs:
                 # Let the mob steer around the same obstacles the manager
                 # resolves after movement (swept, so no tunnelling).
                 mob.wall_manager = self.building_manager
@@ -1136,7 +1240,7 @@ class MobManager:
                 new_cx, new_cz = mob.update(dt, player_pos, self.phys_size)
                 new_key = (new_cx, new_cz)
                 if new_key != chunk_key:
-                    mobs_to_remove.append((chunk_key, i, mob))
+                    mobs_to_remove.append((chunk_key, id(mob), mob))
                     if new_key in self.loaded_chunks:
                         mob.chunk_cx = new_cx
                         mob.chunk_cz = new_cz
@@ -1155,12 +1259,19 @@ class MobManager:
                             mob.sound_idle.play()
                 all_mobs.append(mob)
 
-        # Apply removals
-        for chunk_key, idx, mob in mobs_to_remove:
+        # Apply removals by object identity.  Removing by the enumeration
+        # index was unsafe when several mobs left the same chunk in one frame:
+        # after the first pop the remaining indices shifted, leaving copies in
+        # the old chunk while they were also added to the new one.
+        removed_by_chunk = {}
+        for chunk_key, mob_id, mob in mobs_to_remove:
+            removed_by_chunk.setdefault(chunk_key, set()).add(mob_id)
+        for chunk_key, removed_ids in removed_by_chunk.items():
             if chunk_key in self.active_mobs:
-                lst = self.active_mobs[chunk_key]
-                if idx < len(lst) and lst[idx] is mob:
-                    lst.pop(idx)
+                self.active_mobs[chunk_key] = [
+                    mob for mob in self.active_mobs[chunk_key]
+                    if id(mob) not in removed_ids
+                ]
         # Apply additions
         for new_key, mob in mobs_to_add:
             self.active_mobs.setdefault(new_key, []).append(mob)

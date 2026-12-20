@@ -44,8 +44,10 @@ class AimProfile:
 
     name: str = "professional"
     reaction_time: float = 0.18      # delay before the first shot on a new target
-    max_yaw_rate: float = 420.0      # hard angular speed limit
-    max_pitch_rate: float = 320.0
+    max_yaw_rate: float = 240.0      # hard angular speed limit (degrees/s)
+    max_pitch_rate: float = 180.0
+    max_yaw_step_deg: float = 5.0    # max turn per rendered frame (deg)
+    max_pitch_step_deg: float = 5.0
     aim_tau: float = 0.06            # exponential smoothing time constant
     aim_error_deg: float = 0.45      # residual tracking wobble (peak)
     lead_factor: float = 0.9         # 1.0 = perfect projectile lead
@@ -67,8 +69,10 @@ class AimProfile:
 _PROFILES = {
     "casual": dict(
         reaction_time=0.55,
-        max_yaw_rate=160.0,
-        max_pitch_rate=110.0,
+        max_yaw_rate=120.0,
+        max_pitch_rate=90.0,
+        max_yaw_step_deg=3.0,
+        max_pitch_step_deg=3.0,
         aim_tau=0.28,
         aim_error_deg=2.8,
         lead_factor=0.3,
@@ -77,8 +81,10 @@ _PROFILES = {
     ),
     "assisted": dict(
         reaction_time=0.30,
-        max_yaw_rate=260.0,
-        max_pitch_rate=190.0,
+        max_yaw_rate=180.0,
+        max_pitch_rate=140.0,
+        max_yaw_step_deg=4.0,
+        max_pitch_step_deg=4.0,
         aim_tau=0.16,
         aim_error_deg=1.3,
         lead_factor=0.65,
@@ -88,8 +94,10 @@ _PROFILES = {
     "professional": dict(),          # class defaults
     "inhuman": dict(
         reaction_time=0.05,
-        max_yaw_rate=900.0,
-        max_pitch_rate=720.0,
+        max_yaw_rate=420.0,
+        max_pitch_rate=320.0,
+        max_yaw_step_deg=8.0,
+        max_pitch_step_deg=8.0,
         aim_tau=0.03,
         aim_error_deg=0.0,
         lead_factor=1.0,
@@ -157,11 +165,15 @@ def _rotate2d(vector, degrees):
     return (x * c - z * s, x * s + z * c)
 
 
-def _slew_angle(current: float, target: float, dt: float, max_rate: float, tau: float) -> float:
+def _slew_angle(current: float, target: float, dt: float, max_rate: float,
+                tau: float, max_step: float | None = None) -> float:
     """Exponentially approach ``target`` with an angular speed limit.
 
     ``tau`` is the time constant: after ``tau`` seconds ~63% of the remaining
-    error is consumed.  Frame-rate independent and never overshoots.
+    error is consumed.  Frame-rate independent and never overshoots.  When
+    ``max_step`` is given, no single update may turn further than that, so
+    large target switches are spread over multiple rendered frames even on
+    slow hardware.
     """
     delta = _wrap_angle(target - current)
     if abs(delta) < 1e-4:
@@ -169,6 +181,8 @@ def _slew_angle(current: float, target: float, dt: float, max_rate: float, tau: 
     alpha = 1.0 - math.exp(-dt / max(tau, 1e-4))
     step = delta * alpha
     limit = max_rate * dt
+    if max_step is not None and max_step > 0.0:
+        limit = min(limit, max_step)
     if step > limit:
         step = limit
     elif step < -limit:
@@ -827,10 +841,12 @@ class PlayerAI:
         old_pitch = float(getattr(player, "pitch", 0.0))
         player.yaw = _wrap_angle(_slew_angle(
             old_yaw, target_yaw, dt,
-            math.radians(self.profile.max_yaw_rate), self.profile.aim_tau))
+            math.radians(self.profile.max_yaw_rate), self.profile.aim_tau,
+            math.radians(self.profile.max_yaw_step_deg)))
         player.pitch = _clamp(_slew_angle(
             old_pitch, target_pitch, dt,
-            math.radians(self.profile.max_pitch_rate), self.profile.aim_tau),
+            math.radians(self.profile.max_pitch_rate), self.profile.aim_tau,
+            math.radians(self.profile.max_pitch_step_deg)),
             -pitch_limit, pitch_limit)
 
         self._aim_error = max(

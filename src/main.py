@@ -29,6 +29,7 @@ from shaders.terrain_shdr import VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, CROSSHA
 
 from bbox import BoundingBox
 from camera import get_height, project_point
+from capture import VideoRecorder, capture_screenshot, read_framebuffer
 from config import Config
 
 from media.rock import Rock
@@ -47,6 +48,7 @@ from gui.stats import StatsPanel
 from gui.fps import FPSOverlay
 from gui.compass import Compass
 from gui.chat_box import ChatBox
+from gui.recording_indicator import RecordingIndicator
 
 from camera import Camera
 from chunks import ChunkManager
@@ -134,6 +136,10 @@ def run_game():
     random_range = config.get("random_spawn_range", 500)
     camera_mode = config.get("camera_mode", 0)
     draw_fog = config.get("draw_fog", False)
+    screenshot_dir = config.get("screenshots_dir") or "../../screenshots"
+    streamings_dir = config.get("streamings_dir") or "../../streamings"
+    ffmpeg_path = config.get("ffmpeg_path") or "ffmpeg"
+    ffmpeg_params = config.get("ffmpeg_params", [])
     fog_color = numpy.array(config.get("fog_color", [0.1, 0.2, 0.3]))
     house_probability = config.get("house_probability", 0.5)   # approximate number of houses to spawn
     # Compute physical distance to furthest loaded chunk corner
@@ -294,6 +300,11 @@ def run_game():
         mob_manager=mob_manager,
         remote_players_getter=lambda: remote_players,
     )
+    # Restored walls can eject the player from a stale spawn slab; remove any
+    # remaining parasitic cluster and use the final position as the spawn
+    # point that clears nearby mobs.
+    building_manager.clear_spawn_walls()
+    mob_manager.spawn_position = numpy.array(player.position, dtype=float)
 
     shader_3d = Shader(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC)
     shader_crosshair = Shader(CROSSHAIR_VERT_SRC, CROSSHAIR_FRAG_SRC)
@@ -348,6 +359,7 @@ def run_game():
     compass = Compass(screen.width, screen.height, camera, draw_compass, compass_scale)
     stats_panel = StatsPanel(screen.width, screen.height, player, draw_stats)
     fps_overlay = FPSOverlay(screen.width, screen.height, config.get("show_fps", False))
+    recording_indicator = RecordingIndicator(screen.width, screen.height)
     dialog_settings = DialogSettings(window, screen.width, screen.height, config, camera,
                                      player, stats_panel, fps_overlay, compass, player_ai, music_album)
     dialog_portals = DialogPortals(window, screen.width, screen.height, player, camera)
@@ -359,6 +371,7 @@ def run_game():
         glViewport(0, 0, width, height)
         stats_panel.resize(width, height)
         compass.resize(width, height)
+        recording_indicator.resize(width, height)
         dialog_settings.resize(width, height)
         proj = compute_projection(width, height)
         text_renderer.resize(width, height)
@@ -367,6 +380,9 @@ def run_game():
     glfw.set_window_size_callback(window, resize_callback)
 
     keys = {}
+    screenshot_requested = False
+    video_toggle_requested = False
+    video_recorder = VideoRecorder(ffmpeg=ffmpeg_path, extra_params=ffmpeg_params)
 
     def char_callback(window, codepoint):
         char = chr(codepoint)
@@ -383,6 +399,7 @@ def run_game():
     glfw.set_scroll_callback(window, scroll_callback)
 
     def key_callback(window, key, scancode, action, mods):
+        nonlocal screenshot_requested, video_toggle_requested
         if dialog_settings.active:
             if dialog_settings.handle_key(key, ''):
                 return
@@ -412,6 +429,10 @@ def run_game():
                     dialog_portals.close()
                 else:
                     dialog_portals.open()
+            elif key == glfw.KEY_F6: # screenshot
+                screenshot_requested = True
+            elif key == glfw.KEY_F7: # start/stop gameplay video recording
+                video_toggle_requested = True
             elif key == glfw.KEY_B: # equip the rare building weapon
                 if player.equip_building_weapon():
                     logging.info("Building weapon equipped")
@@ -781,6 +802,41 @@ def run_game():
         dialog_portals.draw()
         chat_box.draw()
 
+        if video_toggle_requested:
+            video_toggle_requested = False
+            if video_recorder.is_recording:
+                video_path = video_recorder.stop()
+                logging.info(f"Video saved: {video_path}")
+            else:
+                try:
+                    video_path = video_recorder.start(streamings_dir, screen.width, screen.height)
+                    logging.info(f"Video recording started: {video_path}")
+                except Exception as err:
+                    logging.error(f"Failed to start video recording: {err}")
+
+        recording_indicator.draw(video_recorder.is_recording)
+
+        # Capture after the whole frame (scene + UI) is rendered but before
+        # swapping buffers, so the back buffer still holds the current frame.
+        if screenshot_requested:
+            screenshot_requested = False
+            try:
+                shot_path = capture_screenshot(screenshot_dir, screen.width, screen.height)
+                logging.info(f"Screenshot saved: {shot_path}")
+            except Exception as err:
+                logging.error(f"Failed to save screenshot: {err}", exc_info=True)
+
+        if video_recorder.is_recording:
+            if (screen.width, screen.height) != (video_recorder.width, video_recorder.height):
+                video_path = video_recorder.stop()
+                logging.warning(f"Video recording stopped after window resize: {video_path}")
+            else:
+                try:
+                    video_recorder.capture(read_framebuffer(screen.width, screen.height))
+                except Exception as err:
+                    logging.error(f"Failed to record video frame: {err}", exc_info=True)
+                    video_recorder.stop()
+
         glfw.swap_buffers(window)
         glfw.poll_events()
 
@@ -789,6 +845,9 @@ def run_game():
             return_command = 'reconnect'
             glfw.set_window_should_close(window, True)
             break
+
+    if video_recorder.is_recording:
+        video_recorder.stop()
 
     if network_client:
         network_client.close()

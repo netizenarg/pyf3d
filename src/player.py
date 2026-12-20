@@ -13,10 +13,13 @@ from media.sounds import BuildingUnlock, LevelUp
 from player_mutation import (
     MUTATION_START_LEVEL,
     base_genome,
+    class_description_key,
     class_label,
     ensure_genome,
-    is_current_genome,
+    is_supported_genome,
     mutate_genome,
+    normalize_class_definition,
+    resolve_class_definition,
 )
 
 
@@ -112,6 +115,12 @@ class Player:
         except (TypeError, ValueError):
             self.hero_class_switch_chance = 0.35
         self.hero_class_switch_chance = max(0.0, min(1.0, self.hero_class_switch_chance))
+        # player_genome_description may be a canonical class or a free-form
+        # class description.
+        description = config.get("player_genome_description", "")
+        self.player_genome_description = str(description).strip() if description else ""
+        self._player_genome_description_cache = None
+        self._player_genome_lock_definition = None
         self.hero_genome = None
         try:
             self.building_unlock_level = max(
@@ -217,7 +226,7 @@ class Player:
                     stored = None
                 # Older decorative genomes are discarded and rebuilt with the
                 # anatomy-driven format.
-                if is_current_genome(stored):
+                if is_supported_genome(stored):
                     self.hero_genome = ensure_genome(stored, self.name)
                 else:
                     self.hero_genome = None
@@ -244,6 +253,55 @@ class Player:
         if self.model is not None and hasattr(self.model, 'set_genome') and self.hero_genome:
             self.model.set_genome(self.hero_genome)
 
+    def _resolve_hero_class_lock(self):
+        """Resolve the ``player_genome_description`` parameter to a definition.
+
+        Built-in names map to their built-in definition. Descriptions are
+        parsed into a deterministic custom definition, which is registered in
+        the local ``hero_classes`` table so the same description resolves to
+        the same class later.
+        """
+        name = (self.player_genome_description or "").strip()
+        if not name:
+            self._player_genome_description_cache = None
+            self._player_genome_lock_definition = None
+            return None
+        if (name == self._player_genome_description_cache
+                and self._player_genome_lock_definition is not None):
+            return self._player_genome_lock_definition
+
+        description_key = class_description_key(name)
+        definition = resolve_class_definition(name)
+        if not definition.get("builtin", False):
+            stored = self.serializer.load_hero_class_by_description(description_key)
+            if stored and isinstance(stored.get("definition"), dict):
+                definition = normalize_class_definition(
+                    stored["definition"], fallback_anatomy=definition.get("anatomy", "humanoid")
+                )
+            else:
+                self.serializer.save_hero_class(definition, description_key=description_key)
+        self._player_genome_description_cache = name
+        self._player_genome_lock_definition = definition
+        return definition
+
+    def set_player_genome_description(self, value):
+        """Set/clear the class lock at runtime and re-class the current hero."""
+        self.player_genome_description = str(value).strip() if value else ""
+        self._player_genome_description_cache = None
+        self._player_genome_lock_definition = None
+        if self.level < self.hero_mutation_from_level:
+            return self.hero_genome
+        lock = self._resolve_hero_class_lock()
+        if self.hero_genome and lock and self.hero_genome.get("class_key") != lock.get("key"):
+            self.hero_genome = mutate_genome(
+                self.hero_genome, self.name, self.level, player_id=self.plid,
+                forced_class_definition=lock, class_switch_chance=0.0,
+            )
+            self.serializer.save_hero_model(self.name, self.level, self.hero_genome,
+                                            player_id=self.plid)
+            self._apply_hero_genome()
+        return self.hero_genome
+
     def sync_hero_model(self):
         """Restore (or reconstruct) the hero style matching the current level.
 
@@ -258,17 +316,32 @@ class Player:
             self._apply_hero_genome()
             return self.hero_genome
 
+        lock = self._resolve_hero_class_lock()
+        switch_chance = 0.0 if lock else self.hero_class_switch_chance
+
+        def apply_lock(genome):
+            if lock and genome.get("class_key") != lock.get("key"):
+                genome = mutate_genome(
+                    genome, self.name, self.level, player_id=self.plid,
+                    forced_class_definition=lock, class_switch_chance=switch_chance,
+                )
+                self.serializer.save_hero_model(self.name, self.level, genome,
+                                                player_id=self.plid)
+            return genome
+
         exact = self.serializer.load_hero_model(self.name, self.level)
-        if exact and is_current_genome(exact.get('genome')):
+        if exact and is_supported_genome(exact.get('genome')):
             self.hero_genome = ensure_genome(exact['genome'], self.name, self.level)
+            self.hero_genome = apply_lock(self.hero_genome)
             self._apply_hero_genome()
             return self.hero_genome
 
         # The player row also mirrors the latest genome; use it if the
         # dedicated history row is missing and repair the history table.
-        if (self.hero_genome and is_current_genome(self.hero_genome)
+        if (self.hero_genome and is_supported_genome(self.hero_genome)
                 and int(self.hero_genome.get('level', 0)) == self.level):
             self.hero_genome = ensure_genome(self.hero_genome, self.name, self.level)
+            self.hero_genome = apply_lock(self.hero_genome)
             self.serializer.save_hero_model(self.name, self.level, self.hero_genome,
                                             player_id=self.plid)
             self._apply_hero_genome()
@@ -276,7 +349,7 @@ class Player:
 
         latest = self.serializer.load_latest_hero_model(self.name, self.level)
         if (latest and int(latest['level']) >= threshold
-                and is_current_genome(latest.get('genome'))):
+                and is_supported_genome(latest.get('genome'))):
             genome = ensure_genome(latest['genome'], self.name, latest['level'])
             start_level = int(latest['level']) + 1
         else:
@@ -286,12 +359,14 @@ class Player:
         created = False
         for level in range(start_level, self.level + 1):
             genome = mutate_genome(genome, self.name, level, player_id=self.plid,
-                                   class_switch_chance=self.hero_class_switch_chance)
+                                   class_switch_chance=switch_chance,
+                                   forced_class_definition=lock)
             self.serializer.save_hero_model(self.name, level, genome, player_id=self.plid)
             created = True
         if genome is None:  # defensive fallback; threshold should prevent this
             genome = mutate_genome(None, self.name, self.level, player_id=self.plid,
-                                   class_switch_chance=self.hero_class_switch_chance)
+                                   class_switch_chance=switch_chance,
+                                   forced_class_definition=lock)
             self.serializer.save_hero_model(self.name, self.level, genome, player_id=self.plid)
             created = True
 
@@ -305,8 +380,10 @@ class Player:
         """Create, persist and display a new unique model for the new level."""
         if self.level < self.hero_mutation_from_level:
             return None
+        lock = self._resolve_hero_class_lock()
         genome = mutate_genome(self.hero_genome, self.name, self.level, player_id=self.plid,
-                               class_switch_chance=self.hero_class_switch_chance)
+                               class_switch_chance=0.0 if lock else self.hero_class_switch_chance,
+                               forced_class_definition=lock)
         self.hero_genome = genome
         self.serializer.save_hero_model(self.name, self.level, genome, player_id=self.plid)
         self._apply_hero_genome()

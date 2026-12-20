@@ -444,7 +444,7 @@ class _HeroBuilder:
         ankle = _lerp(hip, ankle, leg_len)
         return hip, knee, ankle
 
-    def _add_hand(self, wrist, side, class_name="humanoid"):
+    def _add_hand(self, wrist, side, anatomy_name="humanoid"):
         body = self.col["body"]
         secondary = self.col["secondary"]
         palm = _add(wrist, (0.0, -0.035, 0.015))
@@ -458,23 +458,23 @@ class _HeroBuilder:
         thumb_base = (palm[0] + side * 0.040, palm[1] - 0.005, palm[2] + 0.02)
         thumb_tip = (palm[0] + side * 0.062, palm[1] - 0.045, palm[2] + 0.045)
         self.tube([thumb_base, thumb_tip], [0.011, 0.006], body, segments=6)
-        if class_name == "aquatic":
+        if anatomy_name == "aquatic":
             # Webbing between the fingers.
             self.blade((palm[0] - 0.030, palm[1] - 0.060, palm[2] + 0.025),
                        (palm[0] + 0.030, palm[1] - 0.060, palm[2] + 0.025),
                        0.070, 0.010, secondary, up_hint=(0.0, 0.0, 1.0))
 
-    def _add_foot(self, ankle, side, class_name="humanoid"):
+    def _add_foot(self, ankle, side, anatomy_name="humanoid"):
         body = self.col["body"]
         claw = self.col["claw"]
         forward = 0.075
-        if class_name == "golem":
+        if anatomy_name == "golem":
             self.ellipsoid((ankle[0], 0.070, ankle[2] + forward * 1.2),
                            (0.130, 0.075, 0.190), body)
             return
         self.ellipsoid((ankle[0], 0.060, ankle[2] + forward),
                        (0.075, 0.052, 0.150), body)
-        if class_name == "flying":
+        if anatomy_name == "flying":
             for index in range(3):
                 x = ankle[0] + (index - 1) * 0.035
                 base = (x, 0.060, ankle[2] + 0.13)
@@ -489,7 +489,7 @@ class _HeroBuilder:
                 x = ankle[0] + (index - 1) * 0.032
                 self.tube([(x, 0.055, ankle[2] + 0.12), (x, 0.045, ankle[2] + 0.20)],
                           [0.017, 0.012], body, segments=6)
-            if class_name == "beast" and self.limbs["claws"] > 0.25:
+            if anatomy_name == "beast" and self.limbs["claws"] > 0.25:
                 for index in range(3):
                     x = ankle[0] + (index - 1) * 0.032
                     self.claw((x, 0.050, ankle[2] + 0.19),
@@ -589,6 +589,20 @@ class _HeroBuilder:
             z = self._surface_z(center, radii, x, y) + 0.008
             points.append((x, y, z))
         self.tube(points, [0.008 * f["mouth"]] * count, col["mouth"], segments=7)
+
+        teeth = int(f.get("teeth", 0) or 0)
+        if teeth > 0:
+            tooth_size = float(f.get("tooth_size", 1.0) or 1.0)
+            for index in range(teeth):
+                t = (index + 0.5) / teeth
+                x = (t - 0.5) * rx * 0.78 * f["mouth"]
+                y = mouth_y + (abs(t - 0.5) * 2.0) * ry * 0.035 - ry * 0.012
+                z = self._surface_z(center, radii, x, y) + 0.014
+                self.ellipsoid(
+                    (x, y, z),
+                    (rx * 0.052 * tooth_size, ry * 0.078 * tooth_size, 0.010),
+                    col["sclera"], segments=6, rings=4,
+                )
 
         if f["fang"] > 0.2:
             for side in (-1, 1):
@@ -763,7 +777,14 @@ class _HeroBuilder:
                            (rx * 0.34, ry * 0.28, rz * 0.42), self.col["body"],
                            segments=10, rings=6)
         self._add_eyes(center, radii, lateral=0.36)
-        self._add_nose_and_mouth(center, radii)
+        if self.f.get("muzzle", 0.0) > 0.30:
+            muzzle_len = 0.10 + 0.10 * self.f["muzzle"]
+            muzzle_center = (0.0, center[1] - ry * 0.18, center[2] + rz * 0.76)
+            muzzle_radii = (rx * 0.70, ry * 0.50, muzzle_len * 0.92)
+            self.ellipsoid(muzzle_center, muzzle_radii, self.col["body"])
+            self._add_nose_and_mouth(center, radii, muzzle=(muzzle_center, muzzle_radii))
+        else:
+            self._add_nose_and_mouth(center, radii)
         self._add_ears(center, radii)
         self._add_hair(center, radii)
         self._add_head_crest(center, radii)
@@ -848,7 +869,14 @@ class _HeroBuilder:
         self.ellipsoid((0.0, center[1] - ry * 0.42, center[2] + rz * 0.28),
                        (rx * 0.76, ry * 0.40, rz * 0.72), self.col["body"])
         self._add_eyes(center, radii, lateral=0.40, glow=0.30)
-        self._add_nose_and_mouth(center, radii)
+        if self.f.get("muzzle", 0.0) > 0.30:
+            muzzle_len = 0.10 + 0.10 * self.f["muzzle"]
+            muzzle_center = (0.0, center[1] - ry * 0.18, center[2] + rz * 0.76)
+            muzzle_radii = (rx * 0.70, ry * 0.50, muzzle_len * 0.92)
+            self.ellipsoid(muzzle_center, muzzle_radii, self.col["body"])
+            self._add_nose_and_mouth(center, radii, muzzle=(muzzle_center, muzzle_radii))
+        else:
+            self._add_nose_and_mouth(center, radii)
         self._add_ears(center, radii)
         if self.h.get("hair") != "feathers":
             self._add_hair(center, radii)
@@ -906,6 +934,39 @@ class _HeroBuilder:
             crack.append((x, y, z))
         self.tube(crack, [0.010] * 6, self.col["mouth"], segments=6)
         self._add_head_crest(center, radii)
+
+    # -- optional anatomy features --------------------------------------
+    def _add_back_wings(self, y, z, span_scale=1.0):
+        """Wings for non-flying classes whose description asks for them."""
+        if self.limbs.get("wings", 0.0) <= 0.2:
+            return
+        body = self.col["body"]
+        secondary = self.col["secondary"]
+        span = self.p["wing_span"] * self.limbs["wings"] * span_scale
+        for side in (-1, 1):
+            shoulder = (side * 0.16 * self.p["shoulder"], y, z)
+            elbow = (side * 0.55 * span, y + 0.10, z + 0.02)
+            wrist = (side * 0.95 * span, y + 0.02, z - 0.04)
+            tip = (side * 1.18 * span, y - 0.12, z - 0.10)
+            self.ellipsoid(shoulder, (0.068, 0.068, 0.068), body,
+                           segments=9, rings=5)
+            self.tube([shoulder, elbow], [0.052, 0.038], body,
+                      segments=self.limb_seg)
+            self.ellipsoid(elbow, (0.038, 0.038, 0.038), body,
+                           segments=9, rings=5)
+            self.tube([elbow, wrist], [0.036, 0.024], body,
+                      segments=self.limb_seg)
+            self.tube([wrist, tip], [0.022, 0.005], body,
+                      segments=max(8, self.limb_seg - 2))
+            for index in range(5):
+                t = index / 4.0
+                if t < 0.6:
+                    base = _lerp(elbow, wrist, t / 0.6)
+                else:
+                    base = _lerp(wrist, tip, (t - 0.6) / 0.4)
+                end = _add(base, (side * 0.03, -0.08 - 0.10 * t, -0.23 - 0.12 * t))
+                self.blade(base, end, 0.072 + 0.045 * t, 0.012, secondary,
+                           up_hint=(0.0, 1.0, 0.0))
 
     # -- class bodies ----------------------------------------------------
     def _build_base_angular(self):
@@ -1005,6 +1066,8 @@ class _HeroBuilder:
             self.ellipsoid(ankle, (0.052, 0.050, 0.052), body, segments=9, rings=5)
             self._add_foot(ankle, side)
 
+        self._add_back_wings(1.30, -0.15)
+
     def _build_beast(self):
         body = self.col["body"]
         p = self.p
@@ -1066,6 +1129,7 @@ class _HeroBuilder:
 
         if self.h.get("hair") == "mane":
             self._add_mane((0.0, 1.12, 0.42), (0.18, 0.16, 0.15))
+        self._add_back_wings(1.15, -0.32)
 
     def _build_aquatic(self):
         body = self.col["body"]
@@ -1240,6 +1304,7 @@ class _HeroBuilder:
             self.ellipsoid(knee, (0.110, 0.110, 0.105), secondary, segments=9, rings=5)
             self.tube([knee, ankle], [0.110, 0.095], body, segments=self.limb_seg)
             self._add_foot(ankle, side, "golem")
+        self._add_back_wings(1.32, -0.22)
 
 
 # ---------------------------------------------------------------------------

@@ -556,7 +556,9 @@ class FlyingBeauty(Beauty):
     def __init__(self, position):
         super().__init__(position)
         self.home_position = self.position.copy()
-        self.flight_phase = random.uniform(0.0, 2.0 * math.pi)
+        # Start at the loop's crossing point (the spawn point) so a newly
+        # spawned insect begins exactly where the item was dropped.
+        self.flight_phase = 0.0
         self.wing_phase = random.uniform(0.0, 2.0 * math.pi)
         self.bob_offset = 0.0
         self._place_on_path()

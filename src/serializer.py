@@ -57,6 +57,17 @@ class Serializer:
                 )
             ''')
             cursor.execute('''
+                CREATE TABLE IF NOT EXISTS hero_classes (
+                    class_key TEXT PRIMARY KEY,
+                    description_key TEXT UNIQUE,
+                    label TEXT,
+                    description TEXT,
+                    anatomy TEXT,
+                    definition TEXT,
+                    created_at TEXT
+                )
+            ''')
+            cursor.execute('''
                 CREATE TABLE IF NOT EXISTS chunks (
                     portal TEXT, -- foreign key to portals.name (NULL if no portal)
                     cx INTEGER,
@@ -307,6 +318,90 @@ class Serializer:
             'seed': row['seed'],
             'style_name': row['style_name'],
             'genome': genome,
+            'created_at': row['created_at'],
+        }
+
+    # ------------------------------------------------------------------
+    # Hero class definitions (including user-described custom classes)
+    # ------------------------------------------------------------------
+    def save_hero_class(self, definition, description_key=None):
+        """Store a custom class definition, keyed by class id and description."""
+        if not isinstance(definition, dict):
+            return False
+        if description_key is None:
+            try:
+                from player_mutation import normalize_class_description
+                description_key = normalize_class_description(definition.get('description', ''))
+            except Exception:
+                description_key = str(definition.get('description', '')).strip().lower()
+        payload = json.dumps(definition, sort_keys=True, separators=(',', ':'))
+        created = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT OR REPLACE INTO hero_classes
+                (class_key, description_key, label, description, anatomy, definition, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                str(definition.get('key', '')),
+                description_key,
+                str(definition.get('label', '')),
+                str(definition.get('description', '')),
+                str(definition.get('anatomy', 'humanoid')),
+                payload,
+                created,
+            ))
+            conn.commit()
+        return True
+
+    def load_hero_class(self, class_key):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM hero_classes WHERE class_key = ?', (str(class_key),))
+            return self._hero_class_row_to_dict(cursor.fetchone())
+
+    def load_hero_class_by_description(self, description_key):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT * FROM hero_classes WHERE description_key = ?',
+                (str(description_key),),
+            )
+            return self._hero_class_row_to_dict(cursor.fetchone())
+
+    def load_hero_classes(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM hero_classes ORDER BY created_at ASC')
+            return [record for record in
+                    (self._hero_class_row_to_dict(row) for row in cursor.fetchall()) if record]
+
+    def clear_hero_classes(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute('DELETE FROM hero_classes')
+            conn.commit()
+
+    @staticmethod
+    def _hero_class_row_to_dict(row):
+        if row is None:
+            return None
+        try:
+            definition = json.loads(row['definition']) if row['definition'] else None
+        except (TypeError, ValueError) as err:
+            logging.error(f"Failed to decode hero class definition: {err}")
+            return None
+        if not isinstance(definition, dict):
+            return None
+        return {
+            'class_key': row['class_key'],
+            'description_key': row['description_key'],
+            'label': row['label'],
+            'description': row['description'],
+            'anatomy': row['anatomy'],
+            'definition': definition,
             'created_at': row['created_at'],
         }
 

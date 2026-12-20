@@ -55,6 +55,9 @@ WALL_DESTROY_DAMAGE = 50.0
 WALL_CRACK_HITS = 5
 #: Number of crack positions understood by the wall shader.
 WALL_MAX_CRACK_MARKS = 5
+#: Restored walls whose slab reaches this close to the player spawn are
+#: considered parasitic leftovers and are removed on startup.
+SPAWN_WALL_CLEAR_RADIUS = 6.0
 
 
 def building_skill_available(player_level, has_building_weapon,
@@ -111,7 +114,8 @@ class Wall:
 
     __slots__ = ('x', 'z', 'base_y', 'yaw', 'width', 'thickness', 'height',
                  'level', 'age', 'n', 'u', 'v', 'terrain_offset',
-                 'segments', 'profile_s', 'profile_y', 'hits', 'cracks')
+                 'segments', 'profile_s', 'profile_y', 'hits', 'cracks',
+                 'bound_radius')
 
     def __init__(self, x, z, base_y, yaw, width, thickness, height, level=30,
                  direction=None, impact_y=None):
@@ -159,6 +163,9 @@ class Wall:
         # only the bottom/top edges follow the terrain profile.
         self.v = world_up
         self.yaw = math.atan2(float(self.n[0]), float(self.n[2]))
+        # Cheap horizontal bounding radius for early collision rejection,
+        # which keeps many-wall scenes responsive.
+        self.bound_radius = math.hypot(self.width * 0.5, self.thickness * 0.5)
         # The projectile hits the terrain exactly, but preserve any vertical
         # offset (e.g. a hit on a roof) so the bottom edge stays consistently
         # above the ground while the bottom-centre point remains the impact.
@@ -244,6 +251,11 @@ class Wall:
         inside a freshly built wall.  The wall's sides are vertical, so the
         footprint is simply width x thickness.
         """
+        dx = float(x) - self.x
+        dz = float(z) - self.z
+        limit = self.bound_radius + float(margin)
+        if dx * dx + dz * dz > limit * limit:
+            return False
         s, across = self._to_local((float(x), 0.0, float(z)))
         return (abs(s) <= self.width * 0.5 + margin
                 and abs(across) <= self.thickness * 0.5 + margin)
@@ -251,6 +263,11 @@ class Wall:
     def collides_with_point(self, point, radius=0.5):
         """Sphere/circle vs the vertical wall slab, using its cached profile."""
         p = numpy.asarray(point, dtype=float)
+        dx = float(p[0]) - self.x
+        dz = float(p[2]) - self.z
+        limit = self.bound_radius + float(radius)
+        if dx * dx + dz * dz > limit * limit:
+            return False
         anchor = numpy.array([self.x, self.base_y, self.z], dtype=float)
         s = float(numpy.dot(p - anchor, self.u))
         if s < -self.width * 0.5 - radius or s > self.width * 0.5 + radius:
@@ -538,6 +555,41 @@ class WallManager:
             for wall in self.walls:
                 self._eject_entities(wall)
 
+    def clear_spawn_walls(self, position=None, radius=None):
+        """Delete restored walls that crowd the player's spawn point.
+
+        A stale save can contain several overlapping walls right where the
+        player respawns.  They make the first frame slow and can pin the
+        player inside a slab, so every wall whose footprint reaches into the
+        spawn clearance area is removed.
+        """
+        player = getattr(self, 'player', None)
+        if position is None:
+            if player is None:
+                return []
+            try:
+                spawn = numpy.asarray(player.position, dtype=float)
+            except (TypeError, ValueError):
+                return []
+        else:
+            spawn = numpy.asarray(position, dtype=float)
+        if radius is None:
+            radius = SPAWN_WALL_CLEAR_RADIUS
+        removed = []
+        kept = []
+        for wall in list(getattr(self, 'walls', [])):
+            if wall.overlaps_footprint(spawn[0], spawn[2], margin=radius):
+                removed.append(wall)
+                release = getattr(self, '_release_wall_mesh', None)
+                if callable(release):
+                    release(wall)
+            else:
+                kept.append(wall)
+        if removed:
+            self.walls = kept
+            logging.info("Removed %s parasitic walls at the player spawn", len(removed))
+        return removed
+
     def clear_restored_areas(self):
         """One-time clean-up for walls loaded from the save database.
 
@@ -548,6 +600,7 @@ class WallManager:
         if self._loaded_areas_cleared:
             return
         self._loaded_areas_cleared = True
+        self.clear_spawn_walls()
         if not self.walls:
             return
         for wall in self.walls:
@@ -1191,13 +1244,29 @@ class WallManager:
         except Exception as err:  # pragma: no cover - defensive
             logging.error("Failed to load walls: %s", err)
             return
+        # Work on the newest records only: older entries would be dropped by
+        # the wall cap anyway, so there is no need to build their meshes or
+        # collision profiles during startup.
+        saved = list(saved)[-self.max_walls:]
+        seen = set()
         for data in saved:
             try:
+                signature = (
+                    round(float(data.get('x', 0.0)), 2),
+                    round(float(data.get('z', 0.0)), 2),
+                    round(float(data.get('yaw', 0.0)), 3),
+                    round(float(data.get('width', 0.0)), 2),
+                    round(float(data.get('height', 0.0)), 2),
+                )
+                if signature in seen:
+                    continue
+                seen.add(signature)
                 self.walls.append(Wall.from_dict(data))
             except Exception as err:  # pragma: no cover - defensive
                 logging.error("Skipping bad wall record: %s", err)
         if len(self.walls) > self.max_walls:
             self.walls = self.walls[-self.max_walls:]
+        self.clear_spawn_walls()
         if self.walls:
             logging.info("Restored %s built walls", len(self.walls))
 

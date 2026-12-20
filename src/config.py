@@ -71,6 +71,7 @@ class Config:
         "player_height": 1.5,
         "hero_mutation_from_level": 2,   # base hero below this level, mutated 3D model from here
         "hero_class_switch_chance": 0.35,  # probability of changing anatomy class on level-up
+        "player_genome_description": "",  # lock a class: built-in name or custom description
         "auto_play": False,
         "ai_profile": "professional",   # casual | assisted | professional | inhuman
         "ai_scan_range": 60.0,
@@ -109,6 +110,10 @@ class Config:
         "play_music": True,
         "play_sounds": True,
         "show_chat": True,
+        "screenshots_dir": "screenshots",  # F6 screenshot destination directory
+        "streamings_dir": "streamings",    # F7 video recording destination directory
+        "ffmpeg_path": "ffmpeg",           # ffmpeg executable for F7 (name or path)
+        "ffmpeg_params": [],               # extra ffmpeg args, appended before output path
         "log_config": DEFAULT_LOG_CONFIG
     }
 

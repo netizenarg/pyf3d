@@ -8,7 +8,7 @@ from logger import logging
 
 class Serializer:
     def __init__(self, db_path):
-        self.allowed_tables = {'player', 'chunks', 'healthes', 'mobs'}
+        self.allowed_tables = {'player', 'chunks', 'healthes', 'mobs', 'walls'}
         self.db_path = db_path
         self._init_db()
 
@@ -93,6 +93,12 @@ class Serializer:
                     cz INTEGER,
                     data BLOB,
                     PRIMARY KEY (cx, cz)
+                )
+            ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS walls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    data TEXT
                 )
             ''')
             conn.commit()
@@ -449,3 +455,28 @@ class Serializer:
             if row:
                 return json.loads(row[0])
             return None
+
+    # ------------------------------------------------------------------
+    # Player-built walls (building system)
+    # ------------------------------------------------------------------
+    def save_walls(self, walls):
+        """Replace the saved wall list with ``walls`` (list of dicts)."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM walls')
+            for wall in walls or []:
+                cursor.execute('INSERT INTO walls (data) VALUES (?)',
+                               (json.dumps(wall),))
+            conn.commit()
+
+    def load_walls(self):
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT data FROM walls ORDER BY id ASC')
+            walls = []
+            for row in cursor.fetchall():
+                try:
+                    walls.append(json.loads(row[0]))
+                except (TypeError, ValueError) as err:
+                    logging.error(f"Failed to decode wall record: {err}")
+            return walls

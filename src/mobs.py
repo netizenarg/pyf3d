@@ -18,6 +18,39 @@ from health_bar import HealthBar
 from media.sounds import Groan
 
 
+DEFAULT_PLAYER_RADIUS = 0.6
+DEFAULT_MOB_RADIUS = 0.6
+#: The player spawn area is cleared out to this many mob radii.
+SPAWN_CLEAR_RADIUS_MULTIPLIER = 4.0
+
+
+def _mob_collision_radius(mob):
+    """Collision radius of a mob, with a safe fallback for custom mobs."""
+    try:
+        radius = float(getattr(mob, 'collision_radius', DEFAULT_MOB_RADIUS))
+    except (TypeError, ValueError):
+        radius = DEFAULT_MOB_RADIUS
+    if not math.isfinite(radius) or radius < 0.0:
+        radius = DEFAULT_MOB_RADIUS
+    return radius
+
+
+def _mob_ground_offset(mob):
+    try:
+        offset = float(getattr(mob, 'ground_offset', 0.5))
+    except (TypeError, ValueError):
+        offset = 0.5
+    if not math.isfinite(offset):
+        offset = 0.5
+    return offset
+
+
+def _place_mob_on_ground(mob):
+    """Keep a mob's origin at its configured height above the terrain."""
+    mob.position[1] = (get_height(mob.position[0], mob.position[2])
+                       + _mob_ground_offset(mob))
+
+
 def get_aimed_mob(camera, mob_manager, max_distance=50.0):
     """Return the closest mob intersected by the camera's forward ray."""
     origin = camera.position
@@ -105,6 +138,12 @@ class Mob:
     ground_offset = 0.5
     #: Offset of the health bar above the mob origin.
     health_bar_offset = 1.2
+    #: Logical body size used to derive building-wall dimensions.
+    body_width = 1.25
+    body_thickness = 1.05
+    body_height = 1.05
+    #: Mob level; elite mobs are level 30 or higher.
+    level = 1
 
     #: Sounds instantiated per mob (``None`` disables the slot).
     SOUND_DIE_CLASS = Groan
@@ -151,11 +190,114 @@ class Mob:
         self.loot_type = None
         self.age = 0.0
         self.yaw = 0.0
+        # Set by MobManager so the mob can steer around houses and walls.
+        self.wall_manager = None
+        self.house_manager = None
 
         self.sound_die = self._get_sound(npc_type, 'die', self.SOUND_DIE_CLASS)
         self.sound_attack = self._get_sound(npc_type, 'attack', self.SOUND_ATTACK_CLASS)
         self.sound_idle = self._get_sound(npc_type, 'idle', self.SOUND_IDLE_CLASS)
         self.idle_timer = random.uniform(5.0, 12.0)
+
+    def _blocked_candidate(self, candidate, radius=None):
+        """Whether moving from the current position to ``candidate`` hits an obstacle."""
+        if radius is None:
+            radius = self.collision_radius
+        if self.wall_manager is not None:
+            checker = getattr(self.wall_manager, 'segment_blocked', None)
+            try:
+                if callable(checker):
+                    if checker(self.position, candidate, radius):
+                        return True
+                elif self.wall_manager.collides_with_point(candidate, radius):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        if self.house_manager is not None:
+            try:
+                if self.house_manager.collides_with_point(candidate, radius):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    def _wall_detour(self, dx, dz, step):
+        """Tangent move toward the nearest open end of a blocking wall."""
+        wall_manager = self.wall_manager
+        finder = getattr(wall_manager, 'find_blocking_wall', None)
+        if not callable(finder):
+            return None
+        length = math.hypot(dx, dz)
+        if length < 1e-6:
+            return None
+        # Only the next step needs to be tested; that is much cheaper than
+        # sampling the full line to the player for every stuck mob.
+        direct_candidate = self.position + numpy.array(
+            [dx / length, 0.0, dz / length]) * step
+        direct_candidate[1] = (get_height(direct_candidate[0], direct_candidate[2])
+                               + self.ground_offset)
+        try:
+            wall = finder(self.position, direct_candidate, self.collision_radius)
+        except (TypeError, ValueError):
+            return None
+        if wall is None:
+            return None
+        try:
+            local_x, _ = wall._to_local(self.position)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if abs(local_x) < 0.35:
+            player_pos = self.position + numpy.array([dx, 0.0, dz])
+            try:
+                player_local_x, _ = wall._to_local(player_pos)
+            except (AttributeError, TypeError, ValueError):
+                player_local_x = 0.0
+            sign = 1.0 if player_local_x >= 0.0 else -1.0
+        else:
+            sign = 1.0 if local_x >= 0.0 else -1.0
+        # World direction of the wall's width axis, signed toward the nearer
+        # end of the slab.
+        tangent = numpy.asarray(wall.u, dtype=float) * sign
+        move = tangent * step
+        candidate = self.position + move
+        candidate[1] = get_height(candidate[0], candidate[2]) + self.ground_offset
+        if not self._blocked_candidate(candidate):
+            return move
+        return None
+
+    def _steer_around(self, dx, dz, dt):
+        """Pick a clear move toward the player, going around walls if needed."""
+        step = self.speed * dt
+        if step <= 0.0:
+            return numpy.zeros(3)
+        base_angle = math.atan2(dx, dz)
+        direct = numpy.array([math.sin(base_angle), 0.0,
+                              math.cos(base_angle)]) * step
+        direct_candidate = self.position + direct
+        direct_candidate[1] = (get_height(direct_candidate[0], direct_candidate[2])
+                               + self.ground_offset)
+        if not self._blocked_candidate(direct_candidate):
+            return direct
+
+        # A wall between the mob and the player: follow the wall face toward
+        # its closest end instead of pushing into it forever.
+        detour = self._wall_detour(dx, dz, step)
+        if detour is not None:
+            return detour
+
+        # Fallback for houses/other round obstacles: progressively wider
+        # detours around the blocked direction.
+        angle_offsets = (0.35, -0.35, 0.70, -0.70, 1.05, -1.05,
+                         1.45, -1.45, math.pi * 0.5, -math.pi * 0.5)
+        for offset in angle_offsets:
+            angle = base_angle + offset
+            move = numpy.array([math.sin(angle), 0.0, math.cos(angle)]) * step
+            candidate = self.position + move
+            candidate[1] = (get_height(candidate[0], candidate[2])
+                            + self.ground_offset)
+            if not self._blocked_candidate(candidate):
+                return move
+        return numpy.zeros(3)
 
     def update(self, dt, player_pos, phys_size):
         self.age += dt
@@ -164,24 +306,29 @@ class Mob:
         dist = math.hypot(dx, dz)
         if dist > 0.01:
             self.yaw = math.atan2(dx, dz)
-        if dist < self.collision_radius:
-            if dist > 0.01: # push away from player
+        # Keep the mob outside the player's collision cylinder even when no
+        # manager-level pass has run yet.  The exactly-coincident case gets a
+        # defined direction instead of dividing by zero and staying fused.
+        min_player_dist = (DEFAULT_PLAYER_RADIUS
+                           + _mob_collision_radius(self))
+        if dist < min_player_dist:
+            if dist > 1e-9:  # push away from player
                 push_dir_x = -dx / dist
                 push_dir_z = -dz / dist
             else:
                 push_dir_x, push_dir_z = 1.0, 0.0
-            push = self.speed * dt * 0.5
-            self.position[0] += push_dir_x * push
-            self.position[2] += push_dir_z * push
+            self.position[0] = player_pos[0] + push_dir_x * min_player_dist
+            self.position[2] = player_pos[2] + push_dir_z * min_player_dist
             new_cx = int(self.position[0] // phys_size)
             new_cz = int(self.position[2] // phys_size)
-            self.position[1] = get_height(self.position[0], self.position[2]) + self.ground_offset
+            _place_mob_on_ground(self)
             return new_cx, new_cz
         if dist < (self.follow_range * 1.5) and dist > 0.5:
-            move = numpy.array([dx / dist, 0.0, dz / dist]) * self.speed * dt
-            new_pos = self.position + move
-            new_pos[1] = get_height(new_pos[0], new_pos[2]) + self.ground_offset
-            self.position = new_pos
+            move = self._steer_around(dx, dz, dt)
+            if numpy.linalg.norm(move) > 1e-9:
+                new_pos = self.position + move
+                new_pos[1] = get_height(new_pos[0], new_pos[2]) + self.ground_offset
+                self.position = new_pos
         new_cx = int(self.position[0] // phys_size)
         new_cz = int(self.position[2] // phys_size)
         return new_cx, new_cz
@@ -192,24 +339,40 @@ class Mob:
             'yaw': self.yaw,
             'npc_type': self.npc_type, 'speed': self.speed,
             'follow_range': self.follow_range, 'attack_range': self.attack_range,
-            'damage': self.damage, 'health': self.health, 'max_health': self.max_health
+            'damage': self.damage, 'health': self.health, 'max_health': self.max_health,
+            'level': int(getattr(self, 'level', 1)),
+            'collision_radius': float(self.collision_radius),
         }
 
     @classmethod
     def from_dict(cls, data, chunk_cx, chunk_cz):
         npc_type = data.get('npc_type', 'basic')
         mob_class = Mob.MOB_TYPES.get(npc_type, cls)
-        mob = mob_class(
-            position=(data['pos_x'], data['pos_y'], data['pos_z']),
-            chunk_cx=chunk_cx, chunk_cz=chunk_cz,
-            speed=data.get('speed', 2.5), follow_range=data.get('follow_range', 15.0),
-            attack_range=data.get('attack_range', 2.0), damage=data.get('damage', 10),
-            npc_type=npc_type
-        )
+        mob_kwargs = {
+            'position': (data['pos_x'], data['pos_y'], data['pos_z']),
+            'chunk_cx': chunk_cx, 'chunk_cz': chunk_cz,
+            'speed': data.get('speed', 2.5),
+            'follow_range': data.get('follow_range', 15.0),
+            'attack_range': data.get('attack_range', 2.0),
+            'damage': data.get('damage', 10),
+            'npc_type': npc_type,
+        }
+        if 'collision_radius' in data:
+            mob_kwargs['collision_radius'] = data['collision_radius']
+        mob = mob_class(**mob_kwargs)
         mob.health = data.get('health', mob.max_health)
         mob.max_health = data.get('max_health', mob.max_health)
         mob.yaw = data.get('yaw', 0.0)
+        mob.level = max(int(getattr(mob_class, 'MIN_LEVEL', 1)),
+                        int(data.get('level', getattr(mob, 'level', 1))))
+        mob.damage = data.get('damage', mob.damage)
         return mob
+
+    def create_loot(self, position, player=None):
+        """Create this mob's loot pickup (``None`` when it has none)."""
+        if self.loot_type is None:
+            return None
+        return self.loot_type(position=position)
 
     def take_damage(self, amount):
         self.health -= amount
@@ -433,7 +596,8 @@ class MobModel:
 
 
 class MobManager:
-    def __init__(self, player, chunk_manager, chunk_size=32, spacing=1.0, loot_manager=None, house_manager=None):
+    def __init__(self, player, chunk_manager, chunk_size=32, spacing=1.0, loot_manager=None,
+                 house_manager=None, building_manager=None):
         self.player = player
         self.chunk_manager = chunk_manager
         self.serializer = chunk_manager.serializer
@@ -445,17 +609,29 @@ class MobManager:
         self.pending_mobs = {}
         self.loot_manager = loot_manager
         self.house_manager = house_manager
+        self.building_manager = building_manager
+        # The spawn point stays fixed for the lifetime of this manager even
+        # while the player walks around (and the camera/player position moves).
+        try:
+            self.spawn_position = numpy.array(player.position, dtype=float)
+        except (TypeError, ValueError):
+            self.spawn_position = numpy.zeros(3, dtype=float)
+        self._spawn_area_cleared = False
 
-        # Mob models, keyed by npc_type.  Importing the wraith module registers
-        # its class in Mob.MOB_TYPES as a side effect.
+        # Mob models, keyed by npc_type.  Importing the wraith/elite modules
+        # registers their classes in Mob.MOB_TYPES as a side effect.
         from mob_wraith import Wraith, WraithModel
+        from mob_elite import Elite, EliteModel
 
         self.wraith_class = Wraith
+        self.elite_class = Elite
         self.mob_model = MobModel(Shader(MOB_VERTEX_SHADER_SRC, MOB_FRAGMENT_SHADER_SRC))
         self.wraith_model = WraithModel()
+        self.elite_model = EliteModel()
         self.mob_models = {
             'basic': self.mob_model,
             'wraith': self.wraith_model,
+            'elite': self.elite_model,
         }
 
         # Expose VAOs for parts drawing
@@ -501,16 +677,34 @@ class MobManager:
         """
         return getattr(self.player, 'level', 0) >= 2
 
+    def _elites_unlocked(self):
+        """Elites only spawn once the hero can learn the building skill."""
+        config = getattr(self.player, 'config', {}) or {}
+        try:
+            gate = int(config.get('elite_spawn_min_player_level', 30))
+        except (TypeError, ValueError):
+            gate = 30
+        return getattr(self.player, 'level', 0) >= gate
+
     def _filter_locked_mobs(self, mobs):
         """Drop monster types whose unlock milestone has not been reached.
 
-        Spawn generation already checks the milestone, but chunks saved by an
-        older build (or by a previous, now-reset player) can still contain
-        wraith entries.  Those must not be restored before level 2 either.
+        Spawn generation already checks the milestones, but chunks saved by
+        an older build (or by a previous, now-reset player) can still contain
+        wraith or elite entries.  Those must not be restored before their
+        unlock level either.
         """
-        if self._wraiths_unlocked():
-            return mobs
-        return [m for m in mobs if getattr(m, 'npc_type', 'basic') != 'wraith']
+        allowed = []
+        wraiths = self._wraiths_unlocked()
+        elites = self._elites_unlocked()
+        for mob in mobs:
+            npc_type = getattr(mob, 'npc_type', 'basic')
+            if npc_type == 'wraith' and not wraiths:
+                continue
+            if npc_type == 'elite' and not elites:
+                continue
+            allowed.append(mob)
+        return allowed
 
     def _generate_mobs_for_chunk(self, cx, cz):
         world_min_x = cx * self.phys_size
@@ -520,14 +714,25 @@ class MobManager:
         count = random.randint(0, 1)
 
         config = getattr(self.player, 'config', {}) or {}
-        wraith_chance = config.get('wraith_spawn_chance', 0.35)
+        wraith_chance = float(config.get('wraith_spawn_chance', 0.35))
+        elite_chance = float(config.get('elite_spawn_chance', 0.30))
+        try:
+            elite_min_level = max(30, int(config.get('elite_level_min', 30)))
+        except (TypeError, ValueError):
+            elite_min_level = 30
         wraith_unlocked = self._wraiths_unlocked()
+        elite_unlocked = self._elites_unlocked()
 
         mobs = []
         for _ in range(count):
             x = random.uniform(world_min_x, world_max_x)
             z = random.uniform(world_min_z, world_max_z)
             y = get_height(x, z) + 0.5
+            if elite_unlocked and random.random() < elite_chance:
+                level = max(elite_min_level, int(getattr(self.player, 'level', 0)))
+                mob = self.elite_class((x, y, z), cx, cz, level=level)
+                mobs.append(mob)
+                continue
             if wraith_unlocked and random.random() < wraith_chance:
                 mob = self.wraith_class((x, y, z), cx, cz)
                 mob.max_health = random.randint(60, 95)
@@ -538,12 +743,191 @@ class MobManager:
                 mob.max_health = random.randint(30, 80)
                 mob.health = mob.max_health
                 mob.damage = random.randint(8, 20)
-            if random.random() < 1.0:
-                loot_keys = list(LOOT_TYPES.keys())
-                if loot_keys:
-                    mob.loot_type = LOOT_TYPES[random.choice(loot_keys)]
+            loot_keys = list(LOOT_TYPES.keys())
+            if loot_keys:
+                mob.loot_type = LOOT_TYPES[random.choice(loot_keys)]
             mobs.append(mob)
         return mobs
+
+    def _get_spawn_position(self):
+        """Return the fixed player spawn point of this manager."""
+        spawn = getattr(self, 'spawn_position', None)
+        if spawn is not None:
+            return numpy.asarray(spawn, dtype=float)
+        player = getattr(self, 'player', None)
+        if player is not None:
+            try:
+                self.spawn_position = numpy.array(player.position, dtype=float)
+                return self.spawn_position
+            except (TypeError, ValueError):
+                pass
+        return numpy.zeros(3, dtype=float)
+
+    @staticmethod
+    def _relocate_mob_away_from_point(mob, point, target_distance, fallback_angle=0.0):
+        """Move a mob to ``target_distance`` horizontally from ``point``.
+
+        Returns ``True`` only when the mob was inside that distance and had to
+        be relocated.  A coincident mob gets a deterministic fallback direction
+        instead of being left fused with the player.
+        """
+        dx = float(mob.position[0]) - float(point[0])
+        dz = float(mob.position[2]) - float(point[2])
+        dist = math.hypot(dx, dz)
+        if dist >= target_distance:
+            return False
+        if dist > 1e-9:
+            nx, nz = dx / dist, dz / dist
+        else:
+            nx, nz = math.cos(fallback_angle), math.sin(fallback_angle)
+        mob.position[0] = float(point[0]) + nx * target_distance
+        mob.position[2] = float(point[2]) + nz * target_distance
+        _place_mob_on_ground(mob)
+        return True
+
+    def _clear_mobs_near_spawn(self, mobs, spawn=None, radius_multiplier=None):
+        """Instantly relocate mobs inside the spawn area to its outer edge."""
+        if radius_multiplier is None:
+            radius_multiplier = SPAWN_CLEAR_RADIUS_MULTIPLIER
+        if spawn is None:
+            spawn = self._get_spawn_position()
+        moved = 0
+        for index, mob in enumerate(mobs):
+            radius = _mob_collision_radius(mob)
+            clear_distance = radius * float(radius_multiplier)
+            angle = (index * 2.399963229728653) % math.tau
+            if self._relocate_mob_away_from_point(mob, spawn, clear_distance, angle):
+                moved += 1
+                phys_size = getattr(self, 'phys_size', None)
+                if phys_size:
+                    mob.chunk_cx = int(mob.position[0] // phys_size)
+                    mob.chunk_cz = int(mob.position[2] // phys_size)
+        return moved
+
+    def clear_spawn_area(self, position=None, radius_multiplier=None):
+        """Clear the player's spawn point of every mob.
+
+        Mobs closer to the spawn point than
+        ``radius_multiplier * mob.collision_radius`` (four times the mob's
+        size by default) are instantly relocated to that distance away from
+        the spawn point.  Both active and pending saved mobs are handled.
+        """
+        if radius_multiplier is None:
+            radius_multiplier = SPAWN_CLEAR_RADIUS_MULTIPLIER
+        if position is None:
+            spawn = self._get_spawn_position()
+        else:
+            spawn = numpy.asarray(position, dtype=float)
+        moved = 0
+        all_active = []
+        for mobs in getattr(self, 'active_mobs', {}).values():
+            all_active.extend(mobs)
+        moved += self._clear_mobs_near_spawn(
+            all_active, spawn=spawn, radius_multiplier=radius_multiplier)
+
+        # Pending mobs are stored as serialized dicts for chunks that are not
+        # loaded yet.  Clear them too so they cannot appear fused on load.
+        pending_index = 0
+        for chunk_key, pending_list in getattr(self, 'pending_mobs', {}).items():
+            for data in pending_list:
+                try:
+                    try:
+                        size = float(data.get('collision_radius',
+                                              DEFAULT_MOB_RADIUS))
+                    except (TypeError, ValueError):
+                        size = DEFAULT_MOB_RADIUS
+                    if not math.isfinite(size) or size < 0.0:
+                        size = DEFAULT_MOB_RADIUS
+                    clear_distance = size * float(radius_multiplier)
+                    dx = float(data.get('pos_x', 0.0)) - float(spawn[0])
+                    dz = float(data.get('pos_z', 0.0)) - float(spawn[2])
+                    dist = math.hypot(dx, dz)
+                    if dist >= clear_distance:
+                        pending_index += 1
+                        continue
+                    if dist > 1e-9:
+                        nx, nz = dx / dist, dz / dist
+                    else:
+                        angle = (pending_index * 2.399963229728653) % math.tau
+                        nx, nz = math.cos(angle), math.sin(angle)
+                    x = float(spawn[0]) + nx * clear_distance
+                    z = float(spawn[2]) + nz * clear_distance
+                    data['pos_x'] = x
+                    data['pos_z'] = z
+                    mob_type = Mob.MOB_TYPES.get(
+                        data.get('npc_type', 'basic'), Mob)
+                    data['pos_y'] = (get_height(x, z)
+                                     + _mob_ground_offset(mob_type))
+                    moved += 1
+                except (TypeError, ValueError, KeyError):
+                    pass
+                pending_index += 1
+        if moved:
+            logging.debug("Spawn area cleared: relocated %s mobs", moved)
+        return moved
+
+    def _separate_mob_from_player(self, mob, player_pos,
+                                  player_radius=DEFAULT_PLAYER_RADIUS):
+        """Push a single mob out of the player's collision cylinder."""
+        min_dist = player_radius + _mob_collision_radius(mob)
+        dx = float(mob.position[0]) - float(player_pos[0])
+        dz = float(mob.position[2]) - float(player_pos[2])
+        dist = math.hypot(dx, dz)
+        if dist >= min_dist:
+            return False
+        if dist > 1e-9:
+            nx, nz = dx / dist, dz / dist
+        else:
+            # Exactly coincident: any direction is better than staying fused.
+            angle = (id(mob) & 0xFFFF) / 65536.0 * math.tau
+            nx, nz = math.cos(angle), math.sin(angle)
+        mob.position[0] = float(player_pos[0]) + nx * min_dist
+        mob.position[2] = float(player_pos[2]) + nz * min_dist
+        _place_mob_on_ground(mob)
+        return True
+
+    def _separate_mobs(self, all_mobs, iterations=3):
+        """Resolve mob-mob overlaps using each mob's actual collision radius."""
+        for _ in range(max(0, iterations)):
+            changed = False
+            for i, mob1 in enumerate(all_mobs):
+                r1 = _mob_collision_radius(mob1)
+                for j, mob2 in enumerate(all_mobs[i + 1:], i + 1):
+                    r2 = _mob_collision_radius(mob2)
+                    min_dist = r1 + r2
+                    dx = float(mob1.position[0]) - float(mob2.position[0])
+                    dz = float(mob1.position[2]) - float(mob2.position[2])
+                    dist = math.hypot(dx, dz)
+                    if dist >= min_dist:
+                        continue
+                    if dist > 1e-9:
+                        nx, nz = dx / dist, dz / dist
+                    else:
+                        angle = ((i * 7 + j * 13) % 360) * math.pi / 180.0
+                        nx, nz = math.cos(angle), math.sin(angle)
+                    push = (min_dist - dist) * 0.5
+                    mob1.position[0] += nx * push
+                    mob1.position[2] += nz * push
+                    mob2.position[0] -= nx * push
+                    mob2.position[2] -= nz * push
+                    changed = True
+            if not changed:
+                break
+            for mob in all_mobs:
+                _place_mob_on_ground(mob)
+
+    def _apply_wall_clearance(self, mobs):
+        """Push mobs that were saved/created inside a wall out of it."""
+        if self.building_manager is None:
+            return
+        for mob in mobs:
+            radius = _mob_collision_radius(mob)
+            if not self.building_manager.collides_with_point(mob.position, radius):
+                continue
+            resolved = self.building_manager.resolve_collision(mob.position, radius)
+            mob.position[0] = float(resolved[0])
+            mob.position[2] = float(resolved[2])
+            _place_mob_on_ground(mob)
 
     def _load_mobs_for_chunk(self, cx, cz):
         mobs_data = self.serializer.load_mobs(cx, cz)
@@ -556,11 +940,19 @@ class MobManager:
             mobs = [Mob.from_dict(d, cx, cz) for d in mobs_data]
             allowed = self._filter_locked_mobs(mobs)
             if allowed:
+                self._apply_wall_clearance(allowed)
+                self._clear_mobs_near_spawn(allowed)
                 return allowed
             # The saved chunk contained only locked monster types.  Replace
             # them with a fresh basic population instead of an empty chunk.
-            return self._generate_mobs_for_chunk(cx, cz)
-        return self._generate_mobs_for_chunk(cx, cz)
+            generated = self._generate_mobs_for_chunk(cx, cz)
+            self._apply_wall_clearance(generated)
+            self._clear_mobs_near_spawn(generated)
+            return generated
+        generated = self._generate_mobs_for_chunk(cx, cz)
+        self._apply_wall_clearance(generated)
+        self._clear_mobs_near_spawn(generated)
+        return generated
 
     def _update_spatial_grid(self):
         """Rebuild grid based on current mob positions (called each frame)."""
@@ -586,7 +978,7 @@ class MobManager:
         if key in self.active_mobs:
             self.active_mobs[key] = [m for m in self.active_mobs[key] if m is not mob]
 
-        if mob.loot_type is not None:
+        if mob.loot_type is not None or getattr(mob, 'npc_type', '') == 'elite':
             # Spawn loot at a random direction, 1.2 to 2.0 units away
             angle = random.uniform(0, 2 * math.pi)
             radius = random.uniform(1.2, 2.0)
@@ -597,7 +989,9 @@ class MobManager:
                                     impact_point[2] + offset_z])
             # Place loot on ground
             loot_pos[1] = get_height(loot_pos[0], loot_pos[2]) + 0.5
-            self.loot_manager.add_loot(mob.loot_type(loot_pos))
+            loot = mob.create_loot(loot_pos, self.player)
+            if loot is not None:
+                self.loot_manager.add_loot(loot)
             #logging.debug(f'Restore LOOT {mob.loot_type} at {loot_pos}')
 
         # Determine directions – safe against vertical alignment
@@ -644,6 +1038,39 @@ class MobManager:
             count=getattr(mob, 'death_particle_count', 20),
             color=getattr(mob, 'death_particle_color', (1.0, 0.6, 0.2)),
         )
+
+    def spawn_elite_near_player(self, distance_range=(16.0, 24.0)):
+        """Force one elite to appear near the hero.
+
+        Used when the hero reaches the building unlock level so the required
+        rare drop can always be found even in chunks that were generated
+        before the milestone.
+        """
+        if not hasattr(self, 'elite_class'):
+            return None
+        player_pos = numpy.array(self.player.position, dtype=float)
+        angle = random.uniform(0.0, 2.0 * math.pi)
+        distance = random.uniform(*distance_range)
+        x = player_pos[0] + math.cos(angle) * distance
+        z = player_pos[2] + math.sin(angle) * distance
+        y = get_height(x, z) + self.elite_class.ground_offset
+        try:
+            level = max(int(getattr(self.elite_class, 'MIN_LEVEL', 30)),
+                        int(getattr(self.player, 'level', 0)))
+        except (TypeError, ValueError):
+            level = 30
+        elite = self.elite_class((x, y, z),
+                                 int(x // self.phys_size),
+                                 int(z // self.phys_size),
+                                 level=level)
+        chunk_key = (elite.chunk_cx, elite.chunk_cz)
+        if chunk_key in self.loaded_chunks:
+            self.active_mobs.setdefault(chunk_key, []).append(elite)
+        else:
+            self.pending_mobs.setdefault(chunk_key, []).append(elite.to_dict())
+        logging.info("Spawned level %s elite near the player at %.1f, %.1f",
+                     level, x, z)
+        return elite
 
     def get_nearby_mobs(self, center, radius):
         """Return mobs within a radius using grid lookup."""
@@ -696,10 +1123,16 @@ class MobManager:
         mobs_to_remove = []
         mobs_to_add = []
         all_mobs = []  # list of all mobs for collision resolution
+        previous_positions = {}
         config = getattr(self.player, 'config', {}) or {}
         play_sounds = config.get('play_sounds', False)
         for chunk_key, mobs in list(self.active_mobs.items()):
             for i, mob in enumerate(mobs):
+                # Let the mob steer around the same obstacles the manager
+                # resolves after movement (swept, so no tunnelling).
+                mob.wall_manager = self.building_manager
+                mob.house_manager = self.house_manager
+                previous_positions[id(mob)] = mob.position.copy()
                 new_cx, new_cz = mob.update(dt, player_pos, self.phys_size)
                 new_key = (new_cx, new_cz)
                 if new_key != chunk_key:
@@ -733,49 +1166,80 @@ class MobManager:
             self.active_mobs.setdefault(new_key, []).append(mob)
 
         # Resolve collisions between mobs and with player
-        player_radius = 0.6
-        mob_radius = 0.6
-        min_dist = player_radius + mob_radius
-        # Push mobs away from player
+        player_radius = DEFAULT_PLAYER_RADIUS
+        # Push mobs out of the player's collision cylinder first.  The helper
+        # also handles the exactly-coincident case that used to leave mobs
+        # fused to the player.
         for mob in all_mobs:
-            dx = mob.position[0] - player_pos[0]
-            dz = mob.position[2] - player_pos[2]
-            dist = math.hypot(dx, dz)
-            if dist < min_dist and dist > 0.01:
-                overlap = min_dist - dist
-                push = overlap / dist
-                mob.position[0] += dx * push
-                mob.position[2] += dz * push
-                mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
+            self._separate_mob_from_player(mob, player_pos, player_radius)
 
-        # Mob-mob collision resolution (multiple iterations)
-        for _ in range(3):
-            for i, mob1 in enumerate(all_mobs):
-                for j, mob2 in enumerate(all_mobs[i+1:], i+1):
-                    dx = mob1.position[0] - mob2.position[0]
-                    dz = mob1.position[2] - mob2.position[2]
-                    dist = math.hypot(dx, dz)
-                    if dist < mob_radius * 2 and dist > 0.01:
-                        overlap = (mob_radius * 2) - dist
-                        push = (overlap / dist) * 0.5
-                        mob1.position[0] += dx * push
-                        mob1.position[2] += dz * push
-                        mob2.position[0] -= dx * push
-                        mob2.position[2] -= dz * push
-            # Update heights after each iteration
+        # Mob-mob collision resolution using each mob's actual radius.
+        self._separate_mobs(all_mobs, iterations=3)
+
+        # Swept wall collision: even if a frame was slow, a mob cannot cross
+        # a slab in a single step.
+        if self.building_manager is not None:
             for mob in all_mobs:
-                mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
+                previous = previous_positions.get(id(mob))
+                if previous is None:
+                    continue
+                radius = _mob_collision_radius(mob)
+                resolved = self.building_manager.resolve_movement(
+                    previous, mob.position, radius)
+                mob.position[0] = float(resolved[0])
+                mob.position[2] = float(resolved[2])
 
-        # House collision resolution (after mob‑mob and before final height update)
+        # House collision resolution (after mob-mob and before final height update)
         if self.house_manager is not None:
             for mob in all_mobs:
-                new_pos = self.house_manager.resolve_collision(mob.position, mob_radius)
+                radius = _mob_collision_radius(mob)
+                new_pos = self.house_manager.resolve_collision(mob.position, radius)
                 mob.position[0] = new_pos[0]
                 mob.position[2] = new_pos[2]
 
+        # Built walls block mobs just like houses do.
+        if self.building_manager is not None:
+            for mob in all_mobs:
+                radius = _mob_collision_radius(mob)
+                new_pos = self.building_manager.resolve_collision(mob.position, radius)
+                mob.position[0] = new_pos[0]
+                mob.position[2] = new_pos[2]
+
+        # World collision can push a mob back toward the player (for example a
+        # wall or house right behind it), so re-separate after the world has
+        # been resolved.  Iterating a few times handles tight corners.
+        for _ in range(3):
+            moved_any = False
+            for mob in all_mobs:
+                if self._separate_mob_from_player(mob, player_pos, player_radius):
+                    moved_any = True
+            if not moved_any:
+                break
+            if self.house_manager is not None:
+                for mob in all_mobs:
+                    radius = _mob_collision_radius(mob)
+                    new_pos = self.house_manager.resolve_collision(mob.position, radius)
+                    mob.position[0] = new_pos[0]
+                    mob.position[2] = new_pos[2]
+            if self.building_manager is not None:
+                for mob in all_mobs:
+                    radius = _mob_collision_radius(mob)
+                    new_pos = self.building_manager.resolve_collision(mob.position, radius)
+                    mob.position[0] = new_pos[0]
+                    mob.position[2] = new_pos[2]
+
+        # Final guarantee: never leave a mob inside the player's cylinder.
+        for mob in all_mobs:
+            self._separate_mob_from_player(mob, player_pos, player_radius)
+
+        # Clear the fixed spawn point once the initial chunks have loaded.
+        if not getattr(self, '_spawn_area_cleared', False):
+            self.clear_spawn_area()
+            self._spawn_area_cleared = True
+
         # Update heights after all collision resolutions
         for mob in all_mobs:
-            mob.position[1] = get_height(mob.position[0], mob.position[2]) + mob.ground_offset
+            _place_mob_on_ground(mob)
 
         # Update particles and dead parts
         self.particles = [p for p in self.particles if p.life > 0]

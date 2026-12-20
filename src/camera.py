@@ -74,7 +74,8 @@ def get_height_seed(x: float, z: float, seed: int = 0) -> float:
 
 
 class Camera:
-    def __init__(self, player=None, yaw=0, mouse_sensitivity=1.0, movement_speed=10.0, mode=0, house_manager=None):
+    def __init__(self, player=None, yaw=0, mouse_sensitivity=1.0, movement_speed=10.0, mode=0,
+                 house_manager=None, wall_manager=None):
         self.ai_active = False
         self.mode = mode  # 0 = first‑person, 1 = third‑person
         self.player = player
@@ -93,8 +94,27 @@ class Camera:
         self.mouse_sensitivity = mouse_sensitivity
         self.movement_speed = movement_speed
         self.house_manager = house_manager
+        self.wall_manager = wall_manager
+        if self.player is not None:
+            # Lets systems that teleport the player (e.g. wall ejection) keep
+            # the first-person camera in sync.
+            self.player.camera = self
         self.update_vectors()
         self.adjust_height()
+
+    def is_blocked(self, point):
+        """Whether a point collides with a house or a built wall."""
+        if self.house_manager is not None and self.house_manager.collides_with_point(point):
+            return True
+        if self.wall_manager is not None:
+            height = float(getattr(self.player, 'height', 1.5))
+            if hasattr(self.wall_manager, 'collides_with_body'):
+                if self.wall_manager.collides_with_body(
+                        point[0], point[2], point[1] - height, height, 0.5):
+                    return True
+            elif self.wall_manager.collides_with_point(point):
+                return True
+        return False
 
     def change_rotation_horizontal(self, value):
         self.rotate_only_horizontal = value
@@ -208,18 +228,30 @@ class Camera:
         new_pos = numpy.array(origin) + move * speed
         new_pos[1] = origin[1]  # keep Y: physics updates it afterwards
 
-        # Collision resolution with houses (horizontal sliding only)
-        if self.house_manager and self.house_manager.collides_with_point(new_pos):
+        # Swept wall collision: subdivides the motion and slides along the
+        # wall, so a laggy frame can never tunnel the player through a slab.
+        # The full body (feet to head) is used, not just the eye point, so a
+        # jumping player cannot enter a wall until their feet clear its top.
+        if self.wall_manager is not None:
+            body_resolver = getattr(self.wall_manager, 'resolve_body_movement', None)
+            if callable(body_resolver):
+                new_pos = body_resolver(origin, new_pos, 0.5,
+                                        float(getattr(self.player, 'height', 1.5)))
+            elif hasattr(self.wall_manager, 'resolve_movement'):
+                new_pos = self.wall_manager.resolve_movement(origin, new_pos, 0.5)
+
+        # Collision resolution with houses and built walls (horizontal sliding only)
+        if self.is_blocked(new_pos):
             resolved = False
             test_pos = numpy.array(origin)
             test_pos[0] = new_pos[0]
-            if not self.house_manager.collides_with_point(test_pos):
+            if not self.is_blocked(test_pos):
                 new_pos = test_pos
                 resolved = True
             else:
                 test_pos = numpy.array(origin)
                 test_pos[2] = new_pos[2]
-                if not self.house_manager.collides_with_point(test_pos):
+                if not self.is_blocked(test_pos):
                     new_pos = test_pos
                     resolved = True
             if not resolved:

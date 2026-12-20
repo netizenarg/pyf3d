@@ -87,8 +87,15 @@ class Wraith(Mob):
         if 2.2 < dist < self.follow_range * 1.5:
             step = self.strafe_speed * dt * math.sin(self.age * 0.8 + self.hover_phase)
             if abs(step) > 1e-5:
-                self.position[0] += (-dz / dist) * step
-                self.position[2] += (dx / dist) * step
+                candidate = self.position.copy()
+                candidate[0] += (-dz / dist) * step
+                candidate[2] += (dx / dist) * step
+                candidate[1] = (get_height(candidate[0], candidate[2])
+                                + self.ground_offset)
+                # Do not phase sideways through a wall or a house.
+                if not self._blocked_candidate(candidate):
+                    self.position[0] = candidate[0]
+                    self.position[2] = candidate[2]
 
         self.position[1] = get_height(self.position[0], self.position[2]) + self.ground_offset
         return (int(self.position[0] // phys_size),

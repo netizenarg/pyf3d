@@ -98,6 +98,14 @@ class Config:
         "fog_color": [0.1, 0.2, 0.3],
         "house_probability": 0.5,
         "wraith_spawn_chance": 0.35,   # only after level 2 (20 kills) is reached
+        "elite_spawn_chance": 0.30,    # elite mobs start spawning at level 30
+        "elite_spawn_min_player_level": 30,
+        "elite_level_min": 30,
+        "building_unlock_level": 30,   # hero level required for the building skill
+        "max_walls": 32,               # oldest wall is recycled past this limit
+        "wall_destroy_damage": 50.0,   # combat damage that destroys a wall in one hit
+        "wall_crack_hits": 5,          # weaker hits needed to crack a wall apart
+        "loot_lifetime": 180.0,        # seconds a mob drop stays on the ground
         "play_music": True,
         "play_sounds": True,
         "show_chat": True,

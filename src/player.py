@@ -5,9 +5,11 @@ import numpy
 
 from serializer import Serializer
 from camera import get_height
+from building import BUILDING_UNLOCK_LEVEL, building_skill_available
+from elite_loot import BuildingWeapon, PowerWeapon
 from weapon import BaseWeapon, Weapon
 from bazuka import Bazuka
-from media.sounds import LevelUp
+from media.sounds import BuildingUnlock, LevelUp
 from player_mutation import (
     MUTATION_START_LEVEL,
     base_genome,
@@ -54,6 +56,12 @@ class Bag:
                 bag.weapons[name] = Weapon.from_dict(wdata)
             elif name == 'bazuka':
                 bag.weapons[name] = Bazuka.from_dict(wdata)
+            elif name == 'power':
+                bag.weapons[name] = PowerWeapon.from_dict(wdata)
+            elif name == 'builder':
+                bag.weapons[name] = BuildingWeapon.from_dict(wdata)
+        for weapon in bag.weapons.values():
+            weapon.player = player
         return bag
 
     def add_weapon(self, weapon):
@@ -61,6 +69,7 @@ class Bag:
             return False, f'Full bag weapons capacity = {self.capacity_weapons}'
         if weapon.name in self.weapons:
             return False, f'Weapon {weapon.name} already in bag'
+        weapon.player = self.player
         self.weapons[weapon.name] = weapon
         return True, f'Weapon {weapon.name} success append to bag'
 
@@ -104,6 +113,13 @@ class Player:
             self.hero_class_switch_chance = 0.35
         self.hero_class_switch_chance = max(0.0, min(1.0, self.hero_class_switch_chance))
         self.hero_genome = None
+        try:
+            self.building_unlock_level = max(
+                1, int(config.get("building_unlock_level", BUILDING_UNLOCK_LEVEL)))
+        except (TypeError, ValueError):
+            self.building_unlock_level = BUILDING_UNLOCK_LEVEL
+        self.building_skill = False
+        self.wall_manager = None
         self.life = life
         self.life_max = life_max
         self.mana = mana
@@ -120,7 +136,11 @@ class Player:
         self.load()
         self.change_rotation_handler = None
         self.sound_level_up = LevelUp()
+        self.sound_building_unlock = BuildingUnlock()
         self.chat_box = chat_box
+        # The skill is derived from the hero level and the rare building
+        # weapon in the bag, so it survives restarts without a new DB column.
+        self.refresh_building_skill(notify=False)
 
     @property
     def lweapon(self):
@@ -293,8 +313,114 @@ class Player:
         logging.info(f"Hero mutated at level {self.level}: {self.hero_style} ({self.hero_class})")
         return genome
 
+    # ------------------------------------------------------------------
+    # Building skill
+    # ------------------------------------------------------------------
+    def get_building_weapon(self):
+        """Return the rare building weapon carried in the bag (or ``None``)."""
+        for weapon in self.bag.weapons.values():
+            if getattr(weapon, 'name', '') == 'builder':
+                return weapon
+        return None
+
+    @property
+    def building_level(self):
+        weapon = self.get_building_weapon()
+        return int(getattr(weapon, 'level', 0)) if weapon is not None else 0
+
+    def refresh_building_skill(self, notify=True):
+        """Unlock the building skill at the configured hero level.
+
+        The skill is granted when the hero has reached the unlock level *and*
+        owns the unique rare building weapon dropped by an elite mob.
+        """
+        if self.building_skill:
+            return True
+        weapon = self.get_building_weapon()
+        if not building_skill_available(self.level, weapon is not None,
+                                        self.building_unlock_level):
+            return False
+        self.building_skill = True
+        logging.info(
+            "Building skill unlocked at level %s (weapon level %s)",
+            self.level, getattr(weapon, 'level', '?'),
+        )
+        if notify:
+            if self.config.get("play_sounds", False):
+                self.sound_building_unlock.play()
+            if self.chat_box is not None:
+                self.chat_box.add_message(
+                    "SYSTEM",
+                    f"Building skill unlocked! Wall builder level {self.building_level}. Press B.",
+                )
+        return True
+
+    def equip_building_weapon(self):
+        """Put the rare building weapon in a hand, unlocking the skill first."""
+        return self.equip_construction_tool()
+
+    def equip_construction_tool(self):
+        """Equip the builder, replacing the weakest combat hand.
+
+        The construction tool is a utility, not a combat upgrade, so it must
+        not displace the strongest firearm.  Equal/identical hands default to
+        the right hand.
+        """
+        if not self.refresh_building_skill():
+            return False
+        weapon = self.get_building_weapon()
+        if weapon is None:
+            return False
+        if self.weapon_left == weapon.name or self.weapon_right == weapon.name:
+            return True
+        hand = self._weakest_combat_hand()
+        self.set_weapon(weapon, hand)
+        return True
+
+    @staticmethod
+    def _combat_weapon_power(weapon):
+        """Comparable strength tuple used when choosing what to replace.
+
+        Rank is the main progression indicator; damage-per-second and range
+        break ties between weapons of the same rank.
+        """
+        if weapon is None:
+            return (-1.0, -1.0, -1.0)
+        try:
+            rank = float(getattr(weapon, 'rank', 0.0))
+        except (TypeError, ValueError):
+            rank = 0.0
+        try:
+            damage = float(getattr(weapon, 'damage', 0.0))
+        except (TypeError, ValueError):
+            damage = 0.0
+        try:
+            cooldown = max(1e-3, float(getattr(weapon, 'cooldown', 0.1)))
+        except (TypeError, ValueError):
+            cooldown = 0.1
+        try:
+            ammo_range = float(getattr(weapon, 'ammo_range', 50.0))
+        except (TypeError, ValueError):
+            ammo_range = 50.0
+        return (rank, damage / cooldown, ammo_range)
+
+    def _weakest_combat_hand(self):
+        left = self.lweapon
+        right = self.rweapon
+        if left is right or getattr(left, 'name', None) == getattr(right, 'name', None):
+            return 'right'
+        left_power = self._combat_weapon_power(left)
+        right_power = self._combat_weapon_power(right)
+        if left_power < right_power:
+            return 'left'
+        if right_power < left_power:
+            return 'right'
+        return 'right'
+
     def set_weapon(self, weapon, hand='right'):
-        self.model.change_model_weapon(weapon, hand)
+        weapon.player = self
+        if self.model is not None:
+            self.model.change_model_weapon(weapon, hand)
         if hand == 'right':
             self.weapon_right = weapon.name
         else:
@@ -305,6 +431,15 @@ class Player:
         if not result:
             #logging.debug(msg)
             return False
+        weapon.player = self
+        self.refresh_building_skill()
+        if getattr(weapon, 'name', '') == 'builder':
+            # A construction tool is a utility: replace the weakest hand
+            # instead of the strongest combat weapon.  It stays in the bag
+            # until the building skill is unlocked.
+            if self.building_skill:
+                self.equip_construction_tool()
+            return True
         if self.lweapon.rank < weapon.rank:
             self.set_weapon(weapon, 'left')
         elif self.rweapon.rank < weapon.rank:
@@ -318,6 +453,8 @@ class Player:
         else:
             weapon = self.bag.weapons.get(self.weapon_left, self.bag.default_weapon)
         if weapon is None:
+            return None
+        if getattr(weapon, 'requires_building_skill', False) and not self.building_skill:
             return None
         #logging.debug(f'Weapon {hand} {weapon}')
         ammo = weapon.shoot(position, direction, current_time)
@@ -347,6 +484,21 @@ class Player:
             self.serializer.update('player', ('level', 'killed_mobs'), (self.level, self.killed_mobs))
             if self.level >= self.hero_mutation_from_level:
                 self.evolve_hero()
+            # The building skill becomes available at level 30 *if* the rare
+            # building weapon from an elite mob is already in the bag.
+            self.refresh_building_skill()
+            if (not self.building_skill and self.get_building_weapon() is None
+                    and self.level >= self.building_unlock_level):
+                # Make sure the required rare drop can actually be found even
+                # if every nearby chunk predates the elite spawn milestone.
+                mob_manager = getattr(self, 'mob_manager', None)
+                if mob_manager is not None and hasattr(mob_manager, 'spawn_elite_near_player'):
+                    mob_manager.spawn_elite_near_player()
+                    if self.chat_box is not None:
+                        self.chat_box.add_message(
+                            "SYSTEM",
+                            "An elite mob has appeared nearby. Kill it for the rare building drop.",
+                        )
             if self.level > 1 and callable(self.change_rotation_handler):# start from this level camera.rotate_only_horizontal = False
                 self.change_rotation_handler(False)
 
@@ -370,6 +522,17 @@ class Player:
         self.vertical_velocity -= self.gravity * dt
         new_y = self.position[1] + self.vertical_velocity * dt
         ground_y = terrain_func(self.position[0], self.position[2])
+        # Built walls are solid: their top is a walkable platform.  Only tops
+        # at or below the pre-step feet are considered, otherwise a wall next
+        # to the player would yank them up through its side.
+        wall_manager = getattr(self, 'wall_manager', None)
+        if wall_manager is not None:
+            support = getattr(wall_manager, 'support_height_at', None)
+            if callable(support):
+                feet_before = self.position[1] - self.height
+                top = support(self.position[0], self.position[2], feet_before)
+                if top is not None and top > ground_y:
+                    ground_y = top
         if new_y <= ground_y + self.height:
             new_y = ground_y + self.height
             self.vertical_velocity = 0.0

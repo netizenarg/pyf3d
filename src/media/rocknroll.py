@@ -7,7 +7,7 @@ class RockAndRoll(Music):
 
     def __init__(self, sample_rate=44100):
         self._tempo = 160
-        self._loop_factor = 3.0
+        self._loop_factor = 1.0
         super().__init__(sample_rate)
 
     def generate_notes(self):

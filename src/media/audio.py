@@ -15,6 +15,32 @@ except:
 
 class Audio:
 
+    # Optional recording sink receiving every generated audio buffer.
+    _capture_sink = None
+
+    @classmethod
+    def set_capture_sink(cls, sink):
+        """Register (or clear with ``None``) the audio recording sink."""
+        cls._capture_sink = sink
+
+    @classmethod
+    def _tap_samples(cls, samples, sample_rate):
+        sink = cls._capture_sink
+        if sink is not None:
+            try:
+                sink.add_samples(samples, sample_rate)
+            except Exception as err:
+                logging.error(f"Audio capture error: {err}")
+
+    @classmethod
+    def _tap_pcm(cls, pcm_bytes, sample_rate):
+        sink = cls._capture_sink
+        if sink is not None:
+            try:
+                sink.add_pcm(pcm_bytes, sample_rate)
+            except Exception as err:
+                logging.error(f"Audio capture error: {err}")
+
     def __init__(self):
         self.system = platform.system()
 
@@ -63,7 +89,7 @@ class Audio:
         byte_rate = sample_rate * num_channels * bits_per_sample // 8
         block_align = num_channels * bits_per_sample // 8
         data_size = len(pcm_bytes)
-        header = struct.pack('<4sI4s4sIHHIIHH',
+        header = struct.pack('<4sI4s4sIHHIIHH4sI',
             b'RIFF', 36 + data_size, b'WAVE', b'fmt ',
             16, 1, num_channels, sample_rate, byte_rate,
             block_align, bits_per_sample, b'data', data_size)
@@ -78,9 +104,11 @@ class Audio:
             samples.append(val / 32768.0)
         return samples
 
-    def play(self, samples, sample_rate=44100, volume=0.5):
+    def play(self, samples, sample_rate=44100, volume=0.5, tap=True):
         if volume != 1.0:
             samples = [s * volume for s in samples]
+        if tap:
+            Audio._tap_samples(samples, sample_rate)
         match self.system:
             case 'Windows':
                 wav_bytes = self._samples_to_wav_bytes(samples, sample_rate, volume=volume)#ATTENTION: NOT USE CONSTANT VOLUME
@@ -162,6 +190,7 @@ class Audio:
                 self._stream_buffer.clear()
 
     def stream_write(self, pcm_bytes):
+        Audio._tap_pcm(pcm_bytes, self._stream_sample_rate or 44100)
         if self.system == 'Linux':
             if self._stream_proc is None or self._stream_proc.poll() is not None:
                 self.stream_start(self._stream_sample_rate or 44100)
@@ -200,7 +229,8 @@ class Audio:
                 self._stream_buffer.clear()
             if pcm:
                 samples = self._pcm_to_samples(pcm)
-                self.play(samples, sample_rate=self._stream_sample_rate or 44100, volume=1.0)
+                self.play(samples, sample_rate=self._stream_sample_rate or 44100,
+                          volume=1.0, tap=False)
         self._stream_sample_rate = None
 
     def is_playing(self):

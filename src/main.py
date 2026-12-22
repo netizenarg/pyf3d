@@ -16,6 +16,7 @@ from logger import logging, setup_logging
 
 import ctypes
 import math
+import os
 import random
 import sys
 import time
@@ -29,13 +30,19 @@ from shaders.terrain_shdr import VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, CROSSHA
 
 from bbox import BoundingBox
 from camera import get_height, project_point
-from capture import VideoRecorder, capture_screenshot, read_framebuffer
+from capture import VideoRecorder, capture_screenshot, read_framebuffer, mux_audio
 from config import Config
 
+from media.audio import Audio
+from media.audio_capture import AudioRecorder
 from media.rock import Rock
 from media.rocknroll import RockAndRoll
 from media.jazz import Jazz
 from media.classic import Classic
+from media.nocturne import Nocturne
+from media.track01 import Track01
+from media.track02 import Track02
+from media.track03 import Track03
 from media.album import Album
 
 from network.client import NetworkClient
@@ -225,6 +232,10 @@ def run_game():
     music_album.add(RockAndRoll())
     music_album.add(Jazz())
     music_album.add(Classic())
+    music_album.add(Nocturne())
+    music_album.add(Track01())
+    music_album.add(Track02())
+    music_album.add(Track03())
     logging.debug(f'Album is done {glfw.get_time()}')
 
     bounding_box = BoundingBox()
@@ -383,6 +394,34 @@ def run_game():
     screenshot_requested = False
     video_toggle_requested = False
     video_recorder = VideoRecorder(ffmpeg=ffmpeg_path, extra_params=ffmpeg_params)
+    audio_recorder = AudioRecorder()
+
+    def start_video_recording():
+        audio_path = audio_recorder.start()
+        try:
+            video_path = video_recorder.start(streamings_dir, screen.width, screen.height)
+        except Exception:
+            audio_recorder.stop()
+            try:
+                os.unlink(audio_path)
+            except OSError:
+                pass
+            raise
+        Audio.set_capture_sink(audio_recorder)
+        return video_path
+
+    def stop_video_recording():
+        Audio.set_capture_sink(None)
+        audio_path = audio_recorder.stop() if audio_recorder.is_recording else None
+        video_path = video_recorder.stop()
+        if video_path and audio_path:
+            mux_audio(video_path, audio_path, ffmpeg=ffmpeg_path)
+        elif audio_path:
+            try:
+                os.unlink(audio_path)
+            except OSError:
+                pass
+        return video_path
 
     def char_callback(window, codepoint):
         char = chr(codepoint)
@@ -805,11 +844,11 @@ def run_game():
         if video_toggle_requested:
             video_toggle_requested = False
             if video_recorder.is_recording:
-                video_path = video_recorder.stop()
+                video_path = stop_video_recording()
                 logging.info(f"Video saved: {video_path}")
             else:
                 try:
-                    video_path = video_recorder.start(streamings_dir, screen.width, screen.height)
+                    video_path = start_video_recording()
                     logging.info(f"Video recording started: {video_path}")
                 except Exception as err:
                     logging.error(f"Failed to start video recording: {err}")
@@ -828,14 +867,18 @@ def run_game():
 
         if video_recorder.is_recording:
             if (screen.width, screen.height) != (video_recorder.width, video_recorder.height):
-                video_path = video_recorder.stop()
+                video_path = stop_video_recording()
                 logging.warning(f"Video recording stopped after window resize: {video_path}")
             else:
                 try:
                     video_recorder.capture(read_framebuffer(screen.width, screen.height))
                 except Exception as err:
                     logging.error(f"Failed to record video frame: {err}", exc_info=True)
-                    video_recorder.stop()
+                    stop_video_recording()
+
+        if audio_recorder.is_recording and not video_recorder.is_recording:
+            logging.error("Video recording stopped unexpectedly; finalizing audio")
+            stop_video_recording()
 
         glfw.swap_buffers(window)
         glfw.poll_events()
@@ -846,8 +889,8 @@ def run_game():
             glfw.set_window_should_close(window, True)
             break
 
-    if video_recorder.is_recording:
-        video_recorder.stop()
+    if video_recorder.is_recording or audio_recorder.is_recording:
+        stop_video_recording()
 
     if network_client:
         network_client.close()

@@ -13,7 +13,7 @@ class Rock(Music):
             (40, 32, 4), (45, 36, 4), (47, 40, 4), (40, 44, 4),
             (40, 48, 4), (45, 52, 4), (47, 56, 4), (40, 60, 4)
         ]
-        self._loop_factor = 3.0
+        self._loop_factor = 1.0
         super().__init__(sample_rate)
 
     def generate_notes(self):

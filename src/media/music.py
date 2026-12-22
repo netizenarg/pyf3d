@@ -3,7 +3,6 @@ import threading
 import time
 import concurrent.futures
 import math
-import random
 
 import numpy
 
@@ -33,8 +32,12 @@ def _add_reverb(buffer, sample_rate, delay_ms=50, decay=0.3):
     if delay_samples <= 0 or len(buffer) < delay_samples:
         return buffer
     output = numpy.copy(buffer)
-    for i in range(delay_samples, len(buffer)):
-        output[i] += decay * output[i - delay_samples]
+    # The feedback term only depends on the previous delay block, so each
+    # block can be updated at once instead of walking every sample in Python.
+    for start in range(delay_samples, len(output), delay_samples):
+        end = min(start + delay_samples, len(output))
+        source = output[start - delay_samples:start - delay_samples + (end - start)]
+        output[start:end] += decay * source
     peak = numpy.max(numpy.abs(output))
     if peak > 0:
         output *= 0.8 / peak
@@ -62,6 +65,12 @@ def generate_track(params):
     drums_enabled = params['drums_enabled']
     solo_enabled = params['solo_enabled']
     accompaniment_enabled = params['accompaniment_enabled']
+    bass_wave = params.get('bass_wave', 'sine')
+    rhythm_wave = params.get('rhythm_wave', 'square')
+    lead_wave = params.get('lead_wave', 'sine')
+    pad_wave = params.get('pad_wave', 'sine')
+    rhythm_add_fifth = params.get('rhythm_add_fifth', True)
+    rng = numpy.random.default_rng()
 
     max_beat = 0.0
     for part in (bass_line, rhythm_guitar, solo_part, accompaniment_part):
@@ -76,57 +85,104 @@ def generate_track(params):
     beat_dur = 60.0 / tempo
     total_dur = total_beats * beat_dur
     num_samples = int(sample_rate * total_dur)
-    samples = [0.0] * num_samples
+    samples = numpy.zeros(num_samples, dtype=numpy.float32)
 
     def mix_in(start_beat, dur_beats, freq, wave_type='sine', amplitude=0.3):
         start_sec = start_beat * beat_dur
         dur_sec = dur_beats * beat_dur
         start_idx = int(start_sec * sample_rate)
         num = int(dur_sec * sample_rate)
-        end_idx = min(start_idx + num, num_samples)
         if num <= 0:
             return
         t = numpy.linspace(0, dur_sec, num, endpoint=False, dtype=numpy.float32)
+        angle = 2 * numpy.pi * freq * t
         if wave_type == 'sine':
-            wave = numpy.sin(2 * numpy.pi * freq * t)
+            wave = numpy.sin(angle)
         elif wave_type == 'square':
-            wave = numpy.sign(numpy.sin(2 * numpy.pi * freq * t))
+            wave = numpy.sign(numpy.sin(angle))
         elif wave_type == 'sawtooth':
             wave = 2.0 * (t * freq - numpy.floor(0.5 + t * freq))
+        elif wave_type == 'triangle':
+            phase = t * freq
+            wave = 2.0 * numpy.abs(2.0 * (phase - numpy.floor(phase + 0.5))) - 1.0
+        elif wave_type == 'organ':
+            wave = (
+                numpy.sin(angle)
+                + 0.5 * numpy.sin(2.0 * angle)
+                + 0.25 * numpy.sin(4.0 * angle)
+                + 0.125 * numpy.sin(8.0 * angle)
+            ) / 1.875
         else:
             wave = numpy.zeros(num, dtype=numpy.float32)
         env = _adsr_envelope(num)
-        wave = wave * env * amplitude
-        for i in range(num):
-            idx = start_idx + i
-            if idx < len(samples):
-                samples[idx] += wave[i]
+        wave = (wave * env * amplitude).astype(numpy.float32)
+        if start_idx >= num_samples:
+            return
+        available = min(num, num_samples - start_idx)
+        samples[start_idx:start_idx + available] += wave[:available]
 
     def add_drum(drum_type, beat, amp=0.25):
         start_sec = beat * beat_dur
         idx = int(start_sec * sample_rate)
+        if idx >= num_samples:
+            return
         if drum_type == 'kick':
-            dur_samples = int(0.1 * sample_rate)
-            for i in range(dur_samples):
-                pos = idx + i
-                if pos < num_samples:
-                    t = i / sample_rate
-                    freq = 150 * (1.0 - t * 5)
-                    samples[pos] += amp * math.sin(2 * math.pi * freq * t) * (1.0 - t * 10)
+            dur_samples = min(int(0.1 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            freq = 150 * (1.0 - t * 5)
+            wave = numpy.sin(2 * math.pi * freq * t) * (1.0 - t * 10)
+            samples[idx:idx + dur_samples] += amp * wave
         elif drum_type == 'snare':
-            dur_samples = int(0.08 * sample_rate)
-            for i in range(dur_samples):
-                pos = idx + i
-                if pos < num_samples:
-                    t = i / sample_rate
-                    samples[pos] += amp * (random.random() * 2 - 1) * (1.0 - t * 12)
+            dur_samples = min(int(0.08 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            noise = rng.uniform(-1.0, 1.0, dur_samples).astype(numpy.float32)
+            samples[idx:idx + dur_samples] += amp * noise * (1.0 - t * 12)
         elif drum_type == 'hihat':
-            dur_samples = int(0.04 * sample_rate)
-            for i in range(dur_samples):
-                pos = idx + i
-                if pos < num_samples:
-                    t = i / sample_rate
-                    samples[pos] += amp * 0.3 * (random.random() * 2 - 1) * (1.0 - t * 25)
+            dur_samples = min(int(0.04 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            noise = rng.uniform(-1.0, 1.0, dur_samples).astype(numpy.float32)
+            samples[idx:idx + dur_samples] += amp * 0.3 * noise * (1.0 - t * 25)
+        elif drum_type == 'clap':
+            dur_samples = min(int(0.22 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            noise = rng.uniform(-1.0, 1.0, dur_samples).astype(numpy.float32)
+            envelope = numpy.zeros(dur_samples, dtype=numpy.float32)
+            for onset, gain in ((0.0, 0.7), (0.012, 0.9), (0.024, 1.0)):
+                mask = t >= onset
+                envelope[mask] = numpy.maximum(
+                    envelope[mask],
+                    gain * numpy.exp(-(t[mask] - onset) * 35.0),
+                )
+            samples[idx:idx + dur_samples] += amp * noise * envelope
+        elif drum_type == 'conga':
+            dur_samples = min(int(0.18 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            freq = 190.0 * (1.0 - t * 1.8)
+            samples[idx:idx + dur_samples] += (
+                amp * numpy.sin(2 * math.pi * freq * t) * (1.0 - t * 5.0)
+            )
+        elif drum_type == 'cowbell':
+            dur_samples = min(int(0.12 * sample_rate), num_samples - idx)
+            if dur_samples <= 0:
+                return
+            t = numpy.arange(dur_samples, dtype=numpy.float32) / sample_rate
+            wave = (
+                numpy.sign(numpy.sin(2 * math.pi * 560.0 * t))
+                + 0.5 * numpy.sign(numpy.sin(2 * math.pi * 800.0 * t))
+            )
+            samples[idx:idx + dur_samples] += (
+                amp * 0.35 * wave * (1.0 - t * 8.0)
+            )
 
     def transposed(note):
         return note + key_shift
@@ -134,26 +190,26 @@ def generate_track(params):
     if bass_line:
         for note, start_beat, dur_beats in bass_line:
             freq = midi_to_freq(transposed(note))
-            mix_in(start_beat, dur_beats, freq, 'sine', amplitude=0.25)
+            mix_in(start_beat, dur_beats, freq, bass_wave, amplitude=0.25)
     if rhythm_guitar:
         for note, start_beat, dur_beats in rhythm_guitar:
             root_freq = midi_to_freq(transposed(note))
-            fifth = midi_to_freq(transposed(note + 7))
-            mix_in(start_beat, dur_beats, root_freq, 'square', amplitude=0.15)
-            mix_in(start_beat, dur_beats, fifth, 'square', amplitude=0.15)
+            mix_in(start_beat, dur_beats, root_freq, rhythm_wave, amplitude=0.15)
+            if rhythm_add_fifth:
+                fifth = midi_to_freq(transposed(note + 7))
+                mix_in(start_beat, dur_beats, fifth, rhythm_wave, amplitude=0.15)
     if solo_enabled and solo_part:
         for note, start_beat, dur_beats in solo_part:
             freq = midi_to_freq(transposed(note))
-            mix_in(start_beat, dur_beats, freq, 'sine', amplitude=0.35)
+            mix_in(start_beat, dur_beats, freq, lead_wave, amplitude=0.35)
     if accompaniment_enabled and accompaniment_part:
         for note, start_beat, dur_beats in accompaniment_part:
             freq = midi_to_freq(transposed(note))
-            mix_in(start_beat, dur_beats, freq, 'sine', amplitude=0.2)
+            mix_in(start_beat, dur_beats, freq, pad_wave, amplitude=0.2)
     if drums_enabled:
         for drum_type, beat in drum_pattern:
             add_drum(drum_type, beat)
-
-    buf = numpy.array(samples, dtype=numpy.float32)
+    buf = samples
     buf = _add_reverb(buf, sample_rate, delay_ms=60, decay=0.25)
     if loop_factor > 1.0:
         tail = numpy.copy(buf)
@@ -167,7 +223,6 @@ def generate_track(params):
             buf[-crossfade_len:] = buf[-crossfade_len:] * fade_out_cross + tail[:crossfade_len] * fade_in_cross
             tail = tail[crossfade_len:]
         buf = numpy.concatenate([buf, tail])
-        total_dur *= 2
     if loop_factor > 2.0:
         left = numpy.copy(buf)
         right = numpy.copy(buf)
@@ -184,7 +239,6 @@ def generate_track(params):
             buf[-crossfade:] = buf[-crossfade:] * fade_out_cross + third[:crossfade] * fade_in_cross
             third = third[crossfade:]
         buf = numpy.concatenate([buf, third])
-        total_dur *= 1.5
 
     peak = numpy.max(numpy.abs(buf))
     if peak > 1.0:
@@ -195,7 +249,8 @@ def generate_track(params):
         buf[-fade_samples:] *= fade_out
         fade_in = numpy.linspace(0.0, 1.0, fade_samples, dtype=numpy.float32)
         buf[:fade_samples] *= fade_in
-    return buf, total_beats
+    effective_beats = len(buf) * tempo / (60.0 * sample_rate)
+    return buf, effective_beats
 
 
 _executor = None
@@ -210,25 +265,32 @@ class Music:
     def __init__(self, sample_rate=44100):
         self.sample_rate = sample_rate
         self.audio = Audio()
-        self._tempo = 120
-        self._key_shift = 0
-        self._volume = 0.5
-        self.drums_enabled = True
-        self.solo_enabled = False
-        self.accompaniment_enabled = False
-        self.bass_line = []
-        self.rhythm_guitar = []
-        self.solo_part = []
-        self.accompaniment_part = []
-        self.drum_pattern = []
+        # Subclasses configure their musical settings before calling super().
+        # Preserve those values instead of overwriting them with defaults.
+        self._tempo = getattr(self, '_tempo', 120)
+        self._key_shift = getattr(self, '_key_shift', 0)
+        self._volume = getattr(self, '_volume', 0.5)
+        self.drums_enabled = getattr(self, 'drums_enabled', True)
+        self.solo_enabled = getattr(self, 'solo_enabled', False)
+        self.accompaniment_enabled = getattr(self, 'accompaniment_enabled', False)
+        self._bass_wave = getattr(self, '_bass_wave', 'sine')
+        self._rhythm_wave = getattr(self, '_rhythm_wave', 'square')
+        self._lead_wave = getattr(self, '_lead_wave', 'sine')
+        self._pad_wave = getattr(self, '_pad_wave', 'sine')
+        self._rhythm_add_fifth = getattr(self, '_rhythm_add_fifth', True)
+        self.bass_line = list(getattr(self, 'bass_line', []))
+        self.rhythm_guitar = list(getattr(self, 'rhythm_guitar', []))
+        self.solo_part = list(getattr(self, 'solo_part', []))
+        self.accompaniment_part = list(getattr(self, 'accompaniment_part', []))
+        self.drum_pattern = list(getattr(self, 'drum_pattern', []))
         self._buffer = None
         self._buffer_duration = 0
         self._playing = False
         self._thread = None
         self._loop_mode = True
         self._loop_finished_event = threading.Event()
-        self._loop_factor = 1.0
-        self.chords = []
+        self._loop_factor = getattr(self, '_loop_factor', 1.0)
+        self.chords = list(getattr(self, 'chords', []))
         self._future = None
         self.generate_notes()
         self._submit_async_generation()
@@ -275,7 +337,12 @@ class Music:
             'loop_factor': self._loop_factor,
             'drums_enabled': self.drums_enabled,
             'solo_enabled': self.solo_enabled,
-            'accompaniment_enabled': self.accompaniment_enabled
+            'accompaniment_enabled': self.accompaniment_enabled,
+            'bass_wave': self._bass_wave,
+            'rhythm_wave': self._rhythm_wave,
+            'lead_wave': self._lead_wave,
+            'pad_wave': self._pad_wave,
+            'rhythm_add_fifth': self._rhythm_add_fifth,
         }
         self._future = _get_executor().submit(generate_track, params)
 

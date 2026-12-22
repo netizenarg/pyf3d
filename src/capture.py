@@ -310,3 +310,80 @@ class VideoRecorder:
                 path,
             )
         return path
+
+
+def mux_audio(video_path, audio_path, ffmpeg="ffmpeg", remove_audio=True):
+    """Mux a recorded WAV audio track into an existing MP4 video.
+
+    The video stream is copied without re-encoding; only the audio track is
+    encoded to AAC.  On failure the original video-only file is kept.
+    """
+    video_path = Path(video_path).expanduser()
+    audio_path = Path(audio_path).expanduser() if audio_path else None
+    temp_output = video_path.with_name(
+        f".{video_path.stem}.mux-{os.getpid()}.mp4"
+    )
+
+    try:
+        if not video_path.is_file() or audio_path is None or not audio_path.is_file():
+            logging.error("Cannot mux audio: missing video or audio file")
+            return video_path
+
+        configured_ffmpeg = os.path.expandvars(os.path.expanduser(str(ffmpeg or "ffmpeg")))
+        executable = shutil.which(configured_ffmpeg) or configured_ffmpeg
+        if not os.path.isfile(executable):
+            logging.error("ffmpeg executable not found: %r", configured_ffmpeg)
+            return video_path
+
+        command = [
+            executable,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-y",
+            "-i", str(video_path),
+            "-i", str(audio_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(temp_output),
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError as err:
+            logging.error("Failed to run ffmpeg for audio muxing: %s", err)
+            return video_path
+
+        if (
+            result.returncode == 0
+            and temp_output.is_file()
+            and temp_output.stat().st_size > 0
+        ):
+            os.replace(temp_output, video_path)
+        else:
+            logging.error(
+                "ffmpeg failed to mux audio into %s (exit code %s)",
+                video_path,
+                result.returncode,
+            )
+        return video_path
+    finally:
+        if temp_output.exists():
+            try:
+                temp_output.unlink()
+            except OSError:
+                pass
+        if remove_audio and audio_path is not None and audio_path.exists():
+            try:
+                audio_path.unlink()
+            except OSError:
+                pass

@@ -4,6 +4,7 @@ Python 3d FPS infinity open world shooter
 [![Discord](https://shields.io)](https://discord.gg/wTN48PTHfA)
 [![Python](https://shields.io)]()
 [![OpenGL](https://shields.io)]()
+[![Youtube](https://shields.io)](https://youtu.be/Q2cIQqk3m1g)
 
 ## view
 ![Gameplay](./pyf3d.gif "screen")

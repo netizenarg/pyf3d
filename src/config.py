@@ -109,6 +109,8 @@ class Config:
         "loot_lifetime": 180.0,        # seconds a mob drop stays on the ground
         "play_music": True,
         "play_sounds": True,
+        "music_volume": 1.0,           # 0.0 to 1.0
+        "sounds_volume": 1.0,          # 0.0 to 1.0
         "show_chat": True,
         "screenshots_dir": "screenshots",  # F6 screenshot destination directory
         "streamings_dir": "streamings",    # F7 video recording destination directory

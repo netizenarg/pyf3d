@@ -16,6 +16,7 @@ from gui.numberbox import NumberBox
 from gui.textbox import TextBox
 from gui.dropdown import Dropdown
 from gui.tabs import Tab
+from media.sounds import Sound
 
 PROTOCOL_OPTIONS = [
     ("Binary (recommended)", "binary"),
@@ -205,6 +206,18 @@ class DialogSettings(Widget):
             self.config["play_sounds"] = value
         player_tab.add_widget(CheckBox("Play Music", "play_music", 0,0,20,20, update_play_music))
         player_tab.add_widget(CheckBox("Play Sounds", "play_sounds", 0,0,20,20, update_play_sounds))
+        
+        def update_music_volume(val):
+            self.config["music_volume"] = val
+            if self.music_album:
+                self.music_album.set_volume(val)
+        def update_sounds_volume(val):
+            self.config["sounds_volume"] = val
+            Sound.master_volume = max(0.0, min(1.0, val))
+        player_tab.add_widget(NumberBox("Music Volume", "music_volume", 0,0,0,0,
+                                       0.0, 1.0, 0.05, update_music_volume))
+        player_tab.add_widget(NumberBox("Sounds Volume", "sounds_volume", 0,0,0,0,
+                                       0.0, 1.0, 0.05, update_sounds_volume))
         def update_show_chat(val):
             if self.player.chat_box:
                 self.player.chat_box.active = val

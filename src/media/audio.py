@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import logging
+import array
 
 try:
     from generator import Generator
@@ -73,10 +74,11 @@ class Audio:
 
         self._stream_proc = None
         self._stream_sample_rate = None
+        self._stream_volume = 1.0
         self._stream_buffer = bytearray()
         self._stream_buffer_lock = threading.Lock()
 
-    def _samples_to_wav_bytes(self, samples, sample_rate, volume):
+    def _samples_to_wav_bytes(self, samples, sample_rate):
         pcm_data = []
         for s in samples:
             s = max(-1.0, min(1.0, s))
@@ -104,14 +106,14 @@ class Audio:
             samples.append(val / 32768.0)
         return samples
 
-    def play(self, samples, sample_rate=44100, volume=0.5, tap=True):
-        if volume != 1.0:
-            samples = [s * volume for s in samples]
+    def play(self, samples, sample_rate=44100, volume=1.0, tap=True):
+        # Apply volume once before platform-specific playback
+        samples = [s * volume for s in samples]
         if tap:
             Audio._tap_samples(samples, sample_rate)
         match self.system:
             case 'Windows':
-                wav_bytes = self._samples_to_wav_bytes(samples, sample_rate, volume=volume)#ATTENTION: NOT USE CONSTANT VOLUME
+                wav_bytes = self._samples_to_wav_bytes(samples, sample_rate)
                 self.WinPlaySound(wav_bytes, self.WinPlaySoundFlags)
             case 'Linux':
                 pcm_bytes = b''
@@ -128,7 +130,7 @@ class Audio:
                 proc.stdin.close()
                 proc.wait()
             case 'Darwin':
-                wav_bytes = self._samples_to_wav_bytes(samples, sample_rate, volume=volume)#ATTENTION: NOT USE CONSTANT VOLUME
+                wav_bytes = self._samples_to_wav_bytes(samples, sample_rate)
                 if self.MacNSSound and self.MacNSData:
                     sound = self.MacNSSound.alloc().initWithData_(self.MacNSData.dataWithBytes_length_(wav_bytes, len(wav_bytes)))
                     if sound:
@@ -173,27 +175,33 @@ class Audio:
         thread.start()
         return thread
 
-    def stream_start(self, sample_rate, volume=0.5):
+    def stream_start(self, sample_rate, volume=1.0):
         self.stream_stop()
         self._stream_sample_rate = sample_rate
+        self._stream_volume = max(0.0, min(1.0, volume))
         if self.system == 'Linux':
-            subprocess.run(['amixer', 'set', 'PCM', f'{int(volume*100)}%'],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._stream_proc = subprocess.Popen(
                 ['aplay', '-f', 'S16_LE', '-c', '1', '-q', '-r', str(sample_rate)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
-        else:
-            with self._stream_buffer_lock:
-                self._stream_buffer.clear()
+        with self._stream_buffer_lock:
+            self._stream_buffer.clear()
 
     def stream_write(self, pcm_bytes):
         Audio._tap_pcm(pcm_bytes, self._stream_sample_rate or 44100)
+        volume = getattr(self, '_stream_volume', 1.0)
+        if volume != 1.0:
+            samples = array.array('h')
+            samples.frombytes(pcm_bytes)
+            for i in range(len(samples)):
+                samples[i] = int(max(-32768, min(32767, samples[i] * volume)))
+            pcm_bytes = samples.tobytes()
         if self.system == 'Linux':
             if self._stream_proc is None or self._stream_proc.poll() is not None:
-                self.stream_start(self._stream_sample_rate or 44100)
+                self.stream_start(self._stream_sample_rate or 44100,
+                                  volume=self._stream_volume)
             while True:
                 try:
                     self._stream_proc.stdin.write(pcm_bytes)

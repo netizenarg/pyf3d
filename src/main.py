@@ -44,6 +44,7 @@ from media.track01 import Track01
 from media.track02 import Track02
 from media.track03 import Track03
 from media.album import Album
+from media.sounds import Sound
 
 from network.client import NetworkClient
 
@@ -236,6 +237,8 @@ def run_game():
     music_album.add(Track01())
     music_album.add(Track02())
     music_album.add(Track03())
+    music_album.set_volume(config.get("music_volume", 1.0))
+    Sound.master_volume = max(0.0, min(1.0, config.get("sounds_volume", 1.0)))
     logging.debug(f'Album is done {glfw.get_time()}')
 
     bounding_box = BoundingBox()

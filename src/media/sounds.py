@@ -7,14 +7,22 @@ from media.audio import Audio
 
 class Sound:
     """Base class for all sound effects. Stores pre‑generated samples."""
+    master_volume = 1.0
+
     def __init__(self):
         self.audio = Audio()
         self.samples = []   # list of float samples
+        self._volume = 1.0
 
-    def play(self, volume=1.0, sample_rate=44100):
+    def play(self, sample_rate=44100):
         """Play the stored sound effect in a background thread."""
         if self.samples:
-            self.audio.play_thread(self.samples, sample_rate=sample_rate, volume=volume)
+            self.audio.play_thread(self.samples, sample_rate=sample_rate,
+                                   volume=self._volume * type(self).master_volume)
+
+    def set_volume(self, volume):
+        """Set the sound volume (0.0 to 1.0)."""
+        self._volume = max(0.0, min(1.0, volume))
 
 
 class Shot(Sound):

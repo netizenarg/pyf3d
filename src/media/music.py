@@ -302,6 +302,10 @@ class Music:
     @volume.setter
     def volume(self, value):
         self._volume = max(0.0, min(1.0, value))
+        try:
+            self.audio._stream_volume = self._volume
+        except AttributeError:
+            pass
 
     @property
     def is_playing(self):
@@ -372,7 +376,7 @@ class Music:
 
     def _stream(self):
         self._wait_for_buffer()
-        self.audio.stream_start(self.sample_rate)
+        self.audio.stream_start(self.sample_rate, volume=self._volume)
         chunk_dur = 0.5
         chunk_beats = (self._tempo / 60.0) * chunk_dur
         total_beats = (self._buffer_duration * self._tempo) / 60.0

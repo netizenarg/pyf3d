@@ -1,6 +1,7 @@
 # text_renderer.py
 import numpy
 import ctypes
+from logger import logging
 from OpenGL.GL import *
 from gui.font import create_font_atlas
 from shaders.shader import Shader
@@ -13,6 +14,10 @@ class TextRenderer:
         self.font_atlas = create_font_atlas(16, 2.0)
         self.font_tex = self.font_atlas.tex_id
         self.shader = Shader(TEXT_VERTEX_SHADER, TEXT_FRAGMENT_SHADER)
+        
+        # Verify shader program is valid
+        if not self.shader.program or self.shader.program == 0:
+            logging.warning("TextRenderer: Failed to compile shader program")
 
         # Quad for text
         quad_verts = numpy.array([
@@ -48,12 +53,24 @@ class TextRenderer:
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
         self.shader.use()
-        glUniform2f(glGetUniformLocation(self.shader.program, "uScreenSize"), self.screen_width, self.screen_height)
-        glUniform3f(glGetUniformLocation(self.shader.program, "uColor"), color[0], color[1], color[2])
-        glUniform1f(glGetUniformLocation(self.shader.program, "uSmoothing"), 0.1 / (size / self.font_atlas.pixel_height))
+        u_screen_size = glGetUniformLocation(self.shader.program, "uScreenSize")
+        if u_screen_size == -1:
+            logging.warning("TextRenderer: uScreenSize uniform not found in shader")
+        glUniform2f(u_screen_size, self.screen_width, self.screen_height)
+        u_color = glGetUniformLocation(self.shader.program, "uColor")
+        if u_color == -1:
+            logging.warning("TextRenderer: uColor uniform not found in shader")
+        glUniform3f(u_color, color[0], color[1], color[2])
+        u_smoothing = glGetUniformLocation(self.shader.program, "uSmoothing")
+        if u_smoothing == -1:
+            logging.warning("TextRenderer: uSmoothing uniform not found in shader")
+        glUniform1f(u_smoothing, 0.1 / (size / self.font_atlas.pixel_height))
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, self.font_tex)
-        glUniform1i(glGetUniformLocation(self.shader.program, "uFontTexture"), 0)
+        u_font_texture = glGetUniformLocation(self.shader.program, "uFontTexture")
+        if u_font_texture == -1:
+            logging.warning("TextRenderer: uFontTexture uniform not found in shader")
+        glUniform1i(u_font_texture, 0)
 
         glBindVertexArray(self.quad_vao)
         scale = size / self.font_atlas.pixel_height
@@ -63,13 +80,23 @@ class TextRenderer:
                 continue
             gw, gh, advance, u0, v0, u1, v1 = glyph
             tex_rect = (u0, v0, u1 - u0, v1 - v0)
-            glUniform4f(glGetUniformLocation(self.shader.program, "uTexRect"), *tex_rect)
+            u_tex_rect = glGetUniformLocation(self.shader.program, "uTexRect")
+            if u_tex_rect == -1:
+                logging.warning("TextRenderer: uTexRect uniform not found in shader")
+            glUniform4f(u_tex_rect, *tex_rect)
             pos_x = x + i * advance * scale
             quad_w = gw * scale
             quad_h = gh * scale
             y_bottom = self.screen_height - (y + quad_h)
-            glUniform2f(glGetUniformLocation(self.shader.program, "uOffset"), pos_x + quad_w/2, y_bottom + quad_h/2)
-            glUniform2f(glGetUniformLocation(self.shader.program, "uScale"), quad_w, quad_h)
+            u_offset = glGetUniformLocation(self.shader.program, "uOffset")
+            if u_offset == -1:
+                logging.warning("TextRenderer: uOffset uniform not found in shader")
+            glUniform2f(u_offset, pos_x + quad_w/2, y_bottom + quad_h/2)
+            
+            u_scale = glGetUniformLocation(self.shader.program, "uScale")
+            if u_scale == -1:
+                logging.warning("TextRenderer: uScale uniform not found in shader")
+            glUniform2f(u_scale, quad_w, quad_h)
             glDrawElements(GL_TRIANGLES, self.quad_index_count, GL_UNSIGNED_INT, None)
 
         glBindVertexArray(0)

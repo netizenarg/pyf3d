@@ -9,6 +9,7 @@ class Album:
         self._playing = False
         self._thread = None
         self._current_index = 0
+        self._volume = 1.0
 
     def add(self, music):
         self._tracks.append(music)
@@ -18,6 +19,14 @@ class Album:
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
+
+    def set_volume(self, volume):
+        """Set the album volume (0.0 to 1.0)."""
+        self._volume = max(0.0, min(1.0, volume))
+        # Apply volume to all tracks
+        for track in self._tracks:
+            if hasattr(track, 'volume'):
+                track.volume = self._volume
 
     def pause(self):
         if self._tracks:

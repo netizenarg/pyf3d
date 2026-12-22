@@ -15,11 +15,10 @@ class Shader:
             # Check for linking errors
             if not glGetProgramiv(self.program, GL_LINK_STATUS):
                 info_log = glGetProgramInfoLog(self.program)
-                logging.error(f"Shader linking error: {info_log}")
+                logging.warning(f"Shader linking error: {info_log}")
 
         except Exception as e:
             logging.error(f"Shader compilation error: {e}")
-            raise
 
     def use(self):
         glUseProgram(self.program)

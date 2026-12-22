@@ -9,6 +9,12 @@ class WraithMoan(Sound):
 
     def __init__(self):
         super().__init__()
+        self._volume = 1.0
+        self._volume = 1.0
+
+    def set_volume(self, volume):
+        """Set the sound volume (0.0 to 1.0)."""
+        self._volume = max(0.0, min(1.0, volume))
         gen = self.audio.generator
         duration = 1.8
         num = int(gen.sample_rate * duration)
@@ -33,6 +39,12 @@ class WraithStrike(Sound):
 
     def __init__(self):
         super().__init__()
+        self._volume = 1.0
+        self._volume = 1.0
+
+    def set_volume(self, volume):
+        """Set the sound volume (0.0 to 1.0)."""
+        self._volume = max(0.0, min(1.0, volume))
         gen = self.audio.generator
         duration = 0.4
         num = int(gen.sample_rate * duration)
@@ -53,6 +65,12 @@ class WraithDeath(Sound):
 
     def __init__(self):
         super().__init__()
+        self._volume = 1.0
+        self._volume = 1.0
+
+    def set_volume(self, volume):
+        """Set the sound volume (0.0 to 1.0)."""
+        self._volume = max(0.0, min(1.0, volume))
         gen = self.audio.generator
         duration = 1.5
         num = int(gen.sample_rate * duration)

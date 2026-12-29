@@ -113,7 +113,7 @@ class Config:
         "sounds_volume": 1.0,          # 0.0 to 1.0
         "show_chat": True,
         "screenshots_dir": "screenshots",  # F6 screenshot destination directory
-        "streamings_dir": "streamings",    # F7 video recording destination directory
+        "streamings_dir": "/home/fir/Videos",    # F7 video recording destination directory
         "ffmpeg_path": "ffmpeg",           # ffmpeg executable for F7 (name or path)
         "ffmpeg_params": [],               # extra ffmpeg args, appended before output path
         "log_config": DEFAULT_LOG_CONFIG

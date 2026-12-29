@@ -145,7 +145,7 @@ def run_game():
     camera_mode = config.get("camera_mode", 0)
     draw_fog = config.get("draw_fog", False)
     screenshot_dir = config.get("screenshots_dir") or "../../screenshots"
-    streamings_dir = config.get("streamings_dir") or "../../streamings"
+    streamings_dir = config.get("streamings_dir") or "/home/fir/Videos"
     ffmpeg_path = config.get("ffmpeg_path") or "ffmpeg"
     ffmpeg_params = config.get("ffmpeg_params", [])
     fog_color = numpy.array(config.get("fog_color", [0.1, 0.2, 0.3]))
@@ -181,7 +181,11 @@ def run_game():
     login_cancelled = False
 
     if network_mode:
-        result = show_login_dialog(window, screen.width, screen.height, login, password)
+        if config.get("auto_network_connection", False) and login:
+            logging.info("Auto network connection enabled; skipping login dialog")
+            result = (login, password)
+        else:
+            result = show_login_dialog(window, screen.width, screen.height, login, password)
         if result is None:
             login_cancelled = True
             network_mode = False
@@ -196,7 +200,7 @@ def run_game():
                 case 'binary':
                     server_url = f'{server_host}:{server_port}'
                 case 'websocket':
-                    server_url = f'ws://{server_host}:{server_port}'
+                    server_url = f'ws://{server_host}:{server_port}/game'
             logging.info(f'Connect will to: {server_url}')
             logging.info(f'Protocol type: {protocol}')
             logging.info(f'Player login: {player.name}')
@@ -242,6 +246,30 @@ def run_game():
     logging.debug(f'Album is done {glfw.get_time()}')
 
     bounding_box = BoundingBox()
+
+    if network_mode and network_client:
+        # In network mode the server owns the world parameters. The
+        # chunk_params message is sent right after authentication; if the
+        # local ChunkManager does not exist yet it would otherwise be
+        # ignored and the client would use its local config grid (e.g. 16)
+        # while the server answers on its own grid (32), leaving terrain
+        # missing or offset. Wait briefly and adopt the server values.
+        wait_deadline = time.time() + 3.0
+        while (time.time() < wait_deadline
+               and network_client.is_connected()
+               and not network_client.pending_chunk_size):
+            time.sleep(0.02)
+        if network_client.pending_chunk_size:
+            chunk_size = network_client.pending_chunk_size
+            if network_client.pending_chunk_spacing:
+                terrain_spacing = network_client.pending_chunk_spacing
+            max_visible_dist = (chunk_size - 1) * (load_radius + 0.5)
+            fog_start = max_visible_dist * 0.6
+            fog_end = max_visible_dist * 0.9
+            logging.info(
+                "Using server chunk params: size=%s spacing=%s",
+                chunk_size, terrain_spacing,
+            )
 
     chunk_manager = ChunkManager(
         chunk_size=chunk_size,

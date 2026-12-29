@@ -214,13 +214,16 @@ class NetworkClient:
     async def _request_chunk_async(self, cx: int, cz: int):
         if self._stop_event.is_set() or not self.is_connected():
             return
+        player_x = round(float(self.player.position[0]), 3)
+        player_y = round(float(self.player.position[1]), 3)
+        player_z = round(float(self.player.position[2]), 3)
         if self.protocol == "binary":
             writer = BinaryWriter()
             writer.write_int32(cx)
             writer.write_int32(cz)
-            writer.write_float(round(self.player.position[0], 3))
-            writer.write_float(round(self.player.position[1], 3))
-            writer.write_float(round(self.player.position[2], 3))
+            writer.write_float(player_x)
+            writer.write_float(player_y)
+            writer.write_float(player_z)
             msg = self.binary_proto.create_message(
                 MessageType.CHUNK_DATA,
                 writer.get_buffer(),
@@ -229,9 +232,6 @@ class NetworkClient:
             await self.ws_proto.send_binary_message(msg.serialize())
         else:
             logging.debug(f"Sending JSON chunk request: {cx},{cz} with player position")
-            player_x = round(self.player.position[0], 3)
-            player_y = round(self.player.position[1], 3)
-            player_z = round(self.player.position[2], 3)
             await self.ws_proto.send_json({
                 "msg": "get_chunk",
                 "x": cx,
@@ -326,6 +326,30 @@ class NetworkClient:
                         if plid in self.remote_players:
                             del self.remote_players[plid]
                     logging.debug(f"player despawn (srvtime {timestamp}): {plid}")
+                case MessageType.PLAYER_POSITION:
+                    reader = BinaryReader(msg.payload)
+                    timestamp = reader.read_uint64()
+                    plid = reader.read_uint64()
+                    x, y, z = reader.read_vector3()
+                    vx, vy, vz = reader.read_vector3()
+                    if plid == self.player.get_id():
+                        self.player.position = (x, y, z)
+                    else:
+                        with self.remote_players_lock:
+                            if plid in self.remote_players:
+                                self.remote_players[plid].update((x, y, z), self.remote_players[plid].yaw,
+                                                                 self.remote_players[plid].health,
+                                                                 self.remote_players[plid].max_health)
+                            else:
+                                self.remote_players[plid] = RemotePlayer(plid, "unknown", (x, y, z), 0.0, 100.0, 100.0)
+                    logging.debug(f"player position (srvtime {timestamp}): {plid} at ({x:.2f},{y:.2f},{z:.2f})")
+                case MessageType.PLAYER_POSITION_CORRECTION:
+                    reader = BinaryReader(msg.payload)
+                    x, y, z = reader.read_vector3()
+                    reader.read_vector3()  # velocity (not stored by the client yet)
+                    timestamp = reader.read_uint64()
+                    self.player.position = (x, y, z)
+                    logging.debug(f"position correction (srvtime {timestamp}): ({x:.2f},{y:.2f},{z:.2f})")
                 case MessageType.CHAT_MESSAGE:
                     reader = BinaryReader(msg.payload)
                     sender = reader.read_string()
@@ -383,7 +407,29 @@ class NetworkClient:
                 case "entity_sync":
                     pass
                 case "player_position":
-                    pass
+                    plid = data.get("player_id", 0)
+                    x = data.get("x", 0.0)
+                    y = data.get("y", 0.0)
+                    z = data.get("z", 0.0)
+                    if plid == self.player.get_id():
+                        self.player.position = (x, y, z)
+                    else:
+                        with self.remote_players_lock:
+                            if plid in self.remote_players:
+                                self.remote_players[plid].update((x, y, z),
+                                                                 self.remote_players[plid].yaw,
+                                                                 self.remote_players[plid].health,
+                                                                 self.remote_players[plid].max_health)
+                            else:
+                                self.remote_players[plid] = RemotePlayer(plid, "unknown", (x, y, z), 0.0, 100.0, 100.0)
+                    logging.debug(f"Player position JSON: {plid} at ({x:.2f},{y:.2f},{z:.2f})")
+                case "player_position_correction":
+                    self.player.position = (
+                        data.get("x", 0.0),
+                        data.get("y", 0.0),
+                        data.get("z", 0.0),
+                    )
+                    logging.debug(f"JSON position correction: {self.player.position}")
                 case "player_spawn":
                     plid = data["player_id"]
                     name = data["name"]
@@ -402,27 +448,44 @@ class NetworkClient:
                             del self.remote_players[plid]
                     logging.debug(f"Player ID:{plid} despawned")
                 case "player_update":
-                    players_data = data.get("players", [])
-                    current_ids = set()
-                    for p in players_data:
-                        plid = p["id"]
-                        current_ids.add(plid)
-                        if plid == self.player.get_id():
-                            continue
-                        pos = (p["x"], p["y"], p["z"])
-                        yaw = p["yaw"]
-                        health = p["health"]
-                        max_health = p["max_health"]
-                        name = p["name"]
+                    if "players" in data:
+                        # Full snapshot form.
+                        players_data = data.get("players", [])
+                        current_ids = set()
+                        for p in players_data:
+                            plid = p["id"]
+                            current_ids.add(plid)
+                            if plid == self.player.get_id():
+                                continue
+                            pos = (p["x"], p["y"], p["z"])
+                            yaw = p["yaw"]
+                            health = p["health"]
+                            max_health = p["max_health"]
+                            name = p["name"]
+                            with self.remote_players_lock:
+                                if plid in self.remote_players:
+                                    self.remote_players[plid].update(pos, yaw, health, max_health)
+                                else:
+                                    self.remote_players[plid] = RemotePlayer(plid, name, pos, yaw, health, max_health)
                         with self.remote_players_lock:
-                            if plid in self.remote_players:
-                                self.remote_players[plid].update(pos, yaw, health, max_health)
-                            else:
-                                self.remote_players[plid] = RemotePlayer(plid, name, pos, yaw, health, max_health)
-                    with self.remote_players_lock:
-                        for plid in list(self.remote_players.keys()):
-                            if plid not in current_ids:
-                                del self.remote_players[plid]
+                            for plid in list(self.remote_players.keys()):
+                                if plid not in current_ids:
+                                    del self.remote_players[plid]
+                    else:
+                        # Single-player incremental update (the JSON form of
+                        # PLAYER_UPDATE / PLAYERS_UPDATE).
+                        plid = data.get("player_id", data.get("id", 0))
+                        if plid and plid != self.player.get_id():
+                            pos = (data.get("x", 0.0), data.get("y", 0.0), data.get("z", 0.0))
+                            yaw = data.get("yaw", 0.0)
+                            health = data.get("health", 100.0)
+                            max_health = data.get("max_health", 100.0)
+                            name = data.get("name", "unknown")
+                            with self.remote_players_lock:
+                                if plid in self.remote_players:
+                                    self.remote_players[plid].update(pos, yaw, health, max_health)
+                                else:
+                                    self.remote_players[plid] = RemotePlayer(plid, name, pos, yaw, health, max_health)
                 case "chat_message":
                     sender = data.get("sender", "")
                     text = data.get("message", "")

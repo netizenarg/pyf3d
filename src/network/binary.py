@@ -140,7 +140,10 @@ class BinaryWriter:
 
     def write_string(self, s: str):
         encoded = s.encode('utf-8')
-        self.write_uint32(len(encoded))
+        if len(encoded) > 0xFFFF:
+            raise ValueError("string too long for the binary protocol")
+        # The C++ BinaryWriter::WriteString uses a uint16 length prefix.
+        self.write_uint16(len(encoded))
         self.buffer.extend(encoded)
 
     def write_bytes(self, data: bytes):
@@ -230,7 +233,7 @@ class BinaryReader:
         return v
 
     def read_string(self) -> str:
-        length = self.read_uint32()
+        length = self.read_uint16()
         self._check(length)
         s = self.data[self.pos:self.pos+length].decode('utf-8')
         self.pos += length

@@ -244,9 +244,22 @@ class ChunkManager:
         self.serializer = player.serializer if player else None
         self.chunks = {}
         self.pending_requests = set()
-        self.generator = ChunkGenerator(chunk_size, spacing)
         self.network_mode = network_mode
         self.network_client = network_client
+        if network_mode and network_client:
+            # The server owns the world grid.  Adopt parameters that may
+            # already have arrived before ChunkManager was constructed
+            # (authentication and chunk_params run on the network thread).
+            server_size = getattr(network_client, "pending_chunk_size", 0)
+            server_spacing = getattr(network_client, "pending_chunk_spacing", 0)
+            if server_size:
+                self.chunk_size = server_size
+            if server_spacing:
+                self.spacing = server_spacing
+            self.generator = None
+        else:
+            self.generator = ChunkGenerator(self.chunk_size, self.spacing)
+        self._last_params_request = 0.0
         if self.network_client:
             self.network_client.chunk_manager = self
         elif player:
@@ -308,6 +321,22 @@ class ChunkManager:
         self.chunks.clear()
 
     def update(self, camera_pos):
+        if self.network_mode and self.network_client:
+            # Late chunk_params: switch grid as soon as the server values
+            # arrive instead of keeping the local config grid forever.
+            server_size = getattr(self.network_client, "pending_chunk_size", 0)
+            server_spacing = getattr(self.network_client, "pending_chunk_spacing", 0)
+            if server_size and (server_size != self.chunk_size or
+                                (server_spacing and server_spacing != self.spacing)):
+                self.update_chunk_params(server_size, server_spacing or self.spacing)
+            if not self.chunk_size or not getattr(self.network_client, "authenticated", False):
+                # Do not request terrain before authentication: the server
+                # may not know our player yet and the grid may change.
+                self._maybe_request_params()
+                return
+            if not server_size:
+                self._maybe_request_params()
+                return
         phys_size = (self.chunk_size - 1) * self.spacing
         cx = int(camera_pos[0] // phys_size)
         cz = int(camera_pos[2] // phys_size)
@@ -328,7 +357,7 @@ class ChunkManager:
                     self.pending_requests.add(key)
                     self.pending_request_time[key] = time.time()
                     self.network_client.request_chunk(*key)
-                elif self.generator:
+                elif not self.network_mode and self.generator:
                     self.pending_requests.add(key)
                     self.generator.request_chunk(*key)
         missed_network_chunk_keys = []
@@ -361,6 +390,11 @@ class ChunkManager:
                 self.pending_requests.discard(key)
                 self.pending_request_time.pop(key, None)
                 if key in needed and key not in self.chunks:
+                    if self.network_mode:
+                        # Retry the server request on the next update.  Never
+                        # fall back to locally generated terrain in network
+                        # mode: its grid/contents may differ from the server.
+                        continue
                     missed_network_chunk_keys.append(key)
                     if self.generator:
                         self.generator.request_chunk(*key)
@@ -374,3 +408,14 @@ class ChunkManager:
                     self.chunks[key] = Chunk(cx, cz, vertices, indices, stones, trees, portal)
                 self.pending_requests.discard(key)
                 self.pending_request_time.pop(key, None)
+
+    def _maybe_request_params(self):
+        """Ask the server for chunk parameters, with a retry timer."""
+        now = time.time()
+        if not self.network_client or now - self._last_params_request < 2.0:
+            return
+        self._last_params_request = now
+        try:
+            self.network_client.request_chunk_params()
+        except Exception:
+            pass

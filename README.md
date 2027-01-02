@@ -8,7 +8,7 @@ Python 3d FPS infinity open world shooter
 
 ## view
 ![Gameplay](./pyf3d.gif "gameplay")
-![Last-edition](./last_edition.gif "last edition")
+![Last-edition](./last-edition.gif "last edition")
 ![Auto-Play AI Mode](./pyf3d_auto.gif "screen auto")
 
 ## lite description

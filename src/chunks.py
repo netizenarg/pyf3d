@@ -78,6 +78,7 @@ class ChunkWorker(mp.Process):
                 indices.extend([i, i + 1, i + self.chunk_size, i + 1, i + self.chunk_size + 1, i + self.chunk_size])
         indices = numpy.array(indices, dtype=numpy.uint32)
         stones, trees = [], []
+        tree_styles = ("kapok", "banyan", "palm")
         rng = random.Random((cx * 1000003) ^ (cz * 1000033))
         num_items = rng.randint(5, 10)
         for _ in range(num_items):
@@ -87,8 +88,12 @@ class ChunkWorker(mp.Process):
             trunk_height = rng.uniform(1.8, 2.2)
             foliage_radius = rng.uniform(1.0, 1.4)
             rotation_y = rng.uniform(0, 2 * math.pi)
+            style = rng.choice(tree_styles)
+            scale = rng.uniform(0.85, 1.25)
             stones.append({'x': x, 'y': y, 'z': z, 'trunk_height': trunk_height, 'foliage_radius': foliage_radius, 'rotation_y': rotation_y})
-            trees.append({'x': x+.5, 'y': y, 'z': z+.5, 'trunk_height': trunk_height, 'foliage_radius': foliage_radius, 'rotation_y': rotation_y})
+            trees.append({'x': x+.5, 'y': y, 'z': z+.5, 'trunk_height': trunk_height,
+                          'foliage_radius': foliage_radius, 'rotation_y': rotation_y,
+                          'style': style, 'scale': scale})
         portal = self._generate_portal(cx, cz, world_origin_x, world_origin_z, phys_width, phys_height, rng)
         return (cx, cz, vertices, indices, stones, trees, portal)
 

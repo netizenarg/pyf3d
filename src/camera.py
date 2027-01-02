@@ -104,8 +104,16 @@ class Camera:
 
     def is_blocked(self, point):
         """Whether a point collides with a house or a built wall."""
-        if self.house_manager is not None and self.house_manager.collides_with_point(point):
-            return True
+        if self.house_manager is not None:
+            body_height = float(getattr(self.player, 'height', 1.5))
+            try:
+                if self.house_manager.collides_with_point(
+                        point, player_height=body_height):
+                    return True
+            except TypeError:
+                # Older / stub house managers only accept the point.
+                if self.house_manager.collides_with_point(point):
+                    return True
         if self.wall_manager is not None:
             height = float(getattr(self.player, 'height', 1.5))
             if hasattr(self.wall_manager, 'collides_with_body'):
@@ -239,6 +247,26 @@ class Camera:
                                         float(getattr(self.player, 'height', 1.5)))
             elif hasattr(self.wall_manager, 'resolve_movement'):
                 new_pos = self.wall_manager.resolve_movement(origin, new_pos, 0.5)
+
+        # Swept, sliding collision around the round huts.  The walls are a
+        # hollow ring with a doorway gap, so the player can walk in and out
+        # only through the front door.  Auto-play also gets a small tangent
+        # assist that steers a blocked straight-line move toward that door.
+        if self.house_manager is not None:
+            house_resolver = getattr(
+                self.house_manager, 'resolve_body_movement', None)
+            if callable(house_resolver):
+                player_height = float(getattr(self.player, 'height', 1.5))
+                ai_goal = (getattr(self.player, 'ai_goal', None)
+                           if self.ai_active else None)
+                try:
+                    new_pos = house_resolver(
+                        origin, new_pos, 0.5, player_height,
+                        door_assist=bool(self.ai_active), goal=ai_goal)
+                except TypeError:
+                    new_pos = house_resolver(
+                        origin, new_pos, 0.5, player_height,
+                        door_assist=bool(self.ai_active))
 
         # Collision resolution with houses and built walls (horizontal sliding only)
         if self.is_blocked(new_pos):

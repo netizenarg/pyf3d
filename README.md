@@ -7,7 +7,8 @@ Python 3d FPS infinity open world shooter
 [![Youtube](https://shields.io)](https://youtu.be/Q2cIQqk3m1g)
 
 ## view
-![Gameplay](./pyf3d.gif "screen")
+![Gameplay](./pyf3d.gif "gameplay")
+![Last-edition](./last-edition.gif "last edition")
 ![Auto-Play AI Mode](./pyf3d_auto.gif "screen auto")
 
 ## lite description

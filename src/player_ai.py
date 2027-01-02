@@ -568,6 +568,10 @@ class PlayerAI:
         self._aim_position = None
         self._aim_at_target = False
         self._retreating = False
+        # The current destination (world XZ) lets world collision steer the
+        # hero through a hut doorway instead of walking into its wall.
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = None
 
         if self._target_gone(self._health_target):
             self._health_target = None
@@ -624,6 +628,9 @@ class PlayerAI:
     def _combat(self, dt, now, health_ratio):
         target = self._target
         mob = target.mob
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = (float(mob.position[0]),
+                                   float(mob.position[2]))
         weapon = self._primary_weapon()
         distance = target.distance
 
@@ -684,6 +691,11 @@ class PlayerAI:
             delta = random.uniform(-80.0, 80.0)
             self._wander_heading = _wrap_angle(self._wander_heading + math.radians(delta))
         heading = (math.sin(self._wander_heading), math.cos(self._wander_heading))
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = (
+                float(self.player.position[0]) + heading[0] * 8.0,
+                float(self.player.position[2]) + heading[1] * 8.0,
+            )
         steer = self._avoid(heading)
         if math.hypot(*steer) < 1e-4:
             self._wander_timer = 0.0
@@ -1002,6 +1014,8 @@ class PlayerAI:
     def _service_pickup(self, entry, now, arrive, collect_radius, speed=1.0):
         """Move to a pickup. Returns True when it should be abandoned."""
         position = entry[0]
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = (float(position[0]), float(position[2]))
         distance = self._distance_to(position)
         if distance <= arrive:
             self._set_move((0.0, 0.0), 0.0)      # wait for the pickup radius
@@ -1018,6 +1032,8 @@ class PlayerAI:
         return False
 
     def _move_towards(self, position, arrive=1.0, speed=1.0):
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = (float(position[0]), float(position[2]))
         player_position = self.player.position
         dx = position[0] - float(player_position[0])
         dz = position[2] - float(player_position[2])
@@ -1050,8 +1066,22 @@ class PlayerAI:
     def _is_blocked(self, from_x, from_z, to_x, to_z):
         if self.house_manager is not None:
             player_height = float(getattr(self.player, "height", 1.5))
-            height = self._terrain_height(from_x, from_z) + player_height
-            if self.house_manager.collides_with_point((to_x, height, to_z)):
+            goal = getattr(self.player, "ai_goal", None)
+            probe_height = self._terrain_height(from_x, from_z) + player_height
+            nav_check = getattr(
+                self.house_manager, "navigation_collides", None)
+            if callable(nav_check):
+                blocked = nav_check(
+                    (to_x, probe_height, to_z),
+                    player_radius=0.5,
+                    player_height=player_height,
+                    start=(from_x, probe_height, from_z),
+                    goal=goal,
+                )
+            else:
+                blocked = self.house_manager.collides_with_point(
+                    (to_x, probe_height, to_z))
+            if blocked:
                 return True
         if self.wall_manager is not None:
             player_height = float(getattr(self.player, "height", 1.5))
@@ -1260,6 +1290,8 @@ class PlayerAI:
     def _release_controls(self):
         if hasattr(self.player, "ai_move"):
             self.player.ai_move = None
+        if hasattr(self.player, "ai_goal"):
+            self.player.ai_goal = None
         movement = getattr(self.player, "movement", None)
         if movement is not None:
             for key in ("w", "a", "s", "d"):

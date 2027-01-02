@@ -98,6 +98,9 @@ class Config:
         "draw_fog": False,
         "fog_color": [0.1, 0.2, 0.3],
         "house_probability": 0.5,
+        "water_probability": 0.48,       # chance a chunk contains a pond/lagoon/pool
+        "spring_probability": 0.38,      # chance a chunk contains a spring/geyser
+        "waterfall_area_probability": 0.035,  # extra rocky waterfall areas per chunk
         "wraith_spawn_chance": 0.35,   # only after level 2 (20 kills) is reached
         "elite_spawn_chance": 0.30,    # elite mobs start spawning at level 30
         "elite_spawn_min_player_level": 30,

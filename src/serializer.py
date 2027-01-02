@@ -3,6 +3,7 @@ import numpy
 import re
 import sqlite3
 import json
+from contextlib import contextmanager
 from logger import logging
 
 
@@ -12,8 +13,22 @@ class Serializer:
         self.db_path = db_path
         self._init_db()
 
+    @contextmanager
+    def _connect(self):
+        """Open a connection, commit/rollback on exit and always close it.
+
+        ``with sqlite3.connect(...)`` only manages the transaction, it does not
+        close the connection; relying on it leaks one file descriptor per call.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS player (
@@ -142,13 +157,13 @@ class Serializer:
                 return
         set_clause = ", ".join(f"{col} = ?" for col in fields)
         query = f"UPDATE {table} SET {set_clause} WHERE {where}"
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(query, values)
             conn.commit()
 
     def save_player(self, player_data):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO player
@@ -166,7 +181,7 @@ class Serializer:
             ''', player_data)
 
     def load_player(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute('SELECT * FROM player WHERE id = 1')
@@ -225,7 +240,7 @@ class Serializer:
         # Network ids are unsigned 64-bit; SQLite INTEGER is signed 64-bit.
         if not (-2**63 <= player_id <= 2**63 - 1):
             player_id &= 0x7FFF_FFFF_FFFF_FFFF
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO player_heroes
@@ -242,7 +257,7 @@ class Serializer:
 
     def load_hero_model(self, player_name, level):
         """Return the exact genome saved for ``level`` (or ``None``)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute('''
@@ -265,7 +280,7 @@ class Serializer:
             query += ' AND level <= ?'
             params.append(int(max_level))
         query += ' ORDER BY level DESC LIMIT 1'
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(query, params)
@@ -274,7 +289,7 @@ class Serializer:
 
     def load_hero_history(self, player_name):
         """Full level-by-level mutation history for a player (oldest first)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute('''
@@ -286,7 +301,7 @@ class Serializer:
             return [record for record in (self._hero_row_to_dict(row) for row in cursor.fetchall()) if record]
 
     def clear_hero_models(self, player_name=None):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             if player_name is None:
                 cursor.execute('DELETE FROM player_heroes')
@@ -336,7 +351,7 @@ class Serializer:
                 description_key = str(definition.get('description', '')).strip().lower()
         payload = json.dumps(definition, sort_keys=True, separators=(',', ':'))
         created = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO hero_classes
@@ -355,14 +370,14 @@ class Serializer:
         return True
 
     def load_hero_class(self, class_key):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute('SELECT * FROM hero_classes WHERE class_key = ?', (str(class_key),))
             return self._hero_class_row_to_dict(cursor.fetchone())
 
     def load_hero_class_by_description(self, description_key):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(
@@ -372,7 +387,7 @@ class Serializer:
             return self._hero_class_row_to_dict(cursor.fetchone())
 
     def load_hero_classes(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute('SELECT * FROM hero_classes ORDER BY created_at ASC')
@@ -380,7 +395,7 @@ class Serializer:
                     (self._hero_class_row_to_dict(row) for row in cursor.fetchall()) if record]
 
     def clear_hero_classes(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute('DELETE FROM hero_classes')
             conn.commit()
 
@@ -406,7 +421,7 @@ class Serializer:
         }
 
     def clear_chunks(self, portal=False):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''DELETE FROM chunks WHERE portal = ?''', (1 if portal else 0, ))
             conn.commit()
@@ -436,7 +451,7 @@ class Serializer:
             })
         stones_json = json.dumps(rounded_stones).encode('utf-8')
         trees_json = json.dumps(rounded_trees).encode('utf-8')
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO chunks (portal, cx, cz, vertices, indices, stones, trees)
@@ -445,7 +460,7 @@ class Serializer:
             conn.commit()
 
     def load_chunk(self, cx, cz):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT portal, vertices, indices, stones, trees FROM chunks WHERE cx = ? AND cz = ?', (cx, cz))
             row = cursor.fetchone()
@@ -461,7 +476,7 @@ class Serializer:
             return None, None, None, None, None
 
     def save_portal(self, name, x, y, z, rotation_y=0.0, scale=1.0, target_name=None):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO portals (name, x, y, z, rotation_y, scale, target_name)
@@ -471,7 +486,7 @@ class Serializer:
 
     def load_all_portals(self):
         portals = []
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT name, x, y, z, rotation_y, scale, target_name FROM portals')
             rows = cursor.fetchall()
@@ -488,13 +503,13 @@ class Serializer:
         return portals
 
     def delete_portal(self, name):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('DELETE FROM portals WHERE name = ?', (name,))
             conn.commit()
 
     def load_portal_by_name(self, name):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT x, y, z, rotation_y, scale, target_name FROM portals WHERE name = ?', (name,))
             row = cursor.fetchone()
@@ -512,7 +527,7 @@ class Serializer:
 
     def save_mobs(self, cx, cz, mobs_data):
         json_str = json.dumps(mobs_data)
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO mobs (cx, cz, data)
@@ -521,7 +536,7 @@ class Serializer:
             conn.commit()
 
     def load_mobs(self, cx, cz):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT data FROM mobs WHERE cx = ? AND cz = ?', (cx, cz))
             row = cursor.fetchone()
@@ -530,7 +545,7 @@ class Serializer:
             return None
 
     def save_health(self, cx, cz, cube_dict):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             if cube_dict is None:
                 cursor.execute('DELETE FROM healthes WHERE cx = ? AND cz = ?', (cx, cz))
@@ -543,7 +558,7 @@ class Serializer:
             conn.commit()
 
     def load_health(self, cx, cz):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT data FROM healthes WHERE cx = ? AND cz = ?', (cx, cz))
             row = cursor.fetchone()
@@ -556,7 +571,7 @@ class Serializer:
     # ------------------------------------------------------------------
     def save_walls(self, walls):
         """Replace the saved wall list with ``walls`` (list of dicts)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('DELETE FROM walls')
             for wall in walls or []:
@@ -565,7 +580,7 @@ class Serializer:
             conn.commit()
 
     def load_walls(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT data FROM walls ORDER BY id ASC')
             walls = []

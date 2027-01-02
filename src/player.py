@@ -142,6 +142,7 @@ class Player:
         self.movement = {'w': False, 'a': False, 's': False, 'd': False}
         self.pitch = 0.0          # vertical look angle, radians (camera/AI shared)
         self.ai_move = None       # world-space (x, z) analog move vector, |v| <= 1
+        self.ai_goal = None       # world-space (x, z) destination for house navigation
         self.load()
         self.change_rotation_handler = None
         self.sound_level_up = LevelUp()

@@ -1,11 +1,18 @@
-import numpy
+"""Mossy jungle boulders.
+
+The rock was rebuilt as a procedural cluster of organically noisy, flattened
+boulders with baked moss caps, normals and vertex colours.  It is lit and
+fogged by its shader instead of being drawn as a flat-coloured box.
+"""
+
 import math
 import random
-import ctypes
 
+import numpy
 from OpenGL.GL import *
 
 from camera import get_height
+from jungle_mesh import MeshBuilder, build_transform_matrix
 from shaders.shader import Shader
 from shaders.stone_shdr import STONE_VERTEX_SHADER, STONE_FRAGMENT_SHADER
 
@@ -25,49 +32,48 @@ class StoneGeometry:
         if StoneGeometry._vao is not None:
             return
 
-        base_vertices = numpy.array([
-            [-0.4, -0.4,  0.4],
-            [ 0.4, -0.4,  0.4],
-            [ 0.4,  0.4,  0.4],
-            [-0.4,  0.4,  0.4],
-            [-0.4, -0.4, -0.4],
-            [ 0.4, -0.4, -0.4],
-            [ 0.4,  0.4, -0.4],
-            [-0.4,  0.4, -0.4],
-        ], dtype=numpy.float32)
+        builder = MeshBuilder()
+        rock_low = (0.20, 0.22, 0.22, 1.0)
+        rock_high = (0.43, 0.44, 0.40, 1.0)
+        rock_mid = (0.30, 0.31, 0.29, 1.0)
+        moss_low = (0.08, 0.22, 0.07, 1.0)
+        moss_high = (0.20, 0.39, 0.12, 1.0)
 
-        rng = random.Random(12345)
-        vertices = base_vertices.copy()
-        for i in range(len(vertices)):
-            dx = rng.uniform(-0.15, 0.15)
-            dy = rng.uniform(-0.15, 0.15)
-            dz = rng.uniform(-0.15, 0.15)
-            vertices[i] += [dx, dy, dz]
+        # Main boulder, flattened where it meets the terrain.
+        builder.add_ellipsoid(
+            (0.0, 0.43, 0.0), (0.58, 0.47, 0.52), rock_low,
+            color_top=rock_high, stacks=9, slices=12, noise=0.16,
+            color_variation=0.10, flatten_bottom=0.0,
+        )
+        # Two smaller shoulders make the silhouette read as a natural cluster.
+        builder.add_ellipsoid(
+            (0.39, 0.19, 0.12), (0.31, 0.24, 0.29), rock_mid,
+            color_top=(0.38, 0.39, 0.35, 1.0), stacks=8, slices=10,
+            noise=0.18, color_variation=0.10, flatten_bottom=0.0,
+        )
+        builder.add_ellipsoid(
+            (-0.37, 0.15, -0.16), (0.26, 0.20, 0.25), rock_mid,
+            color_top=(0.35, 0.36, 0.32, 1.0), stacks=8, slices=10,
+            noise=0.18, color_variation=0.10, flatten_bottom=0.0,
+        )
+        # Moss caps on the upper surfaces.
+        builder.add_ellipsoid(
+            (0.02, 0.84, 0.02), (0.43, 0.085, 0.37), moss_low,
+            color_top=moss_high, stacks=6, slices=10, noise=0.12,
+            color_variation=0.12,
+        )
+        builder.add_ellipsoid(
+            (-0.36, 0.33, 0.16), (0.23, 0.065, 0.20), moss_low,
+            color_top=moss_high, stacks=5, slices=8, noise=0.12,
+            color_variation=0.12,
+        )
+        builder.add_ellipsoid(
+            (0.40, 0.39, 0.12), (0.20, 0.055, 0.18), moss_low,
+            color_top=moss_high, stacks=5, slices=8, noise=0.12,
+            color_variation=0.12,
+        )
 
-        indices = numpy.array([
-            0,1,2, 0,2,3,
-            4,5,6, 4,6,7,
-            0,3,7, 0,7,4,
-            1,2,6, 1,6,5,
-            3,2,6, 3,6,7,
-            0,1,5, 0,5,4
-        ], dtype=numpy.uint32)
-
-        StoneGeometry._vao = glGenVertexArrays(1)
-        vbo = glGenBuffers(1)
-        ebo = glGenBuffers(1)
-
-        glBindVertexArray(StoneGeometry._vao)
-        glBindBuffer(GL_ARRAY_BUFFER, vbo)
-        glBufferData(GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL_STATIC_DRAW)
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
-
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3*4, ctypes.c_void_p(0))
-        glEnableVertexAttribArray(0)
-
-        glBindVertexArray(0)
-        StoneGeometry._vertex_count = len(indices)
+        StoneGeometry._vao, StoneGeometry._vertex_count = builder.upload()
 
     @classmethod
     def get_vao(cls):
@@ -79,63 +85,98 @@ class StoneGeometry:
 
 
 class Stone:
-    def __init__(self, base_x, base_z, rotation_y=None):
+    def __init__(self, base_x, base_z, rotation_y=None, scale=None):
         self.base_x = base_x
         self.base_z = base_z
         self.rotation_y = rotation_y if rotation_y is not None else random.uniform(0, 360)
         self.geometry = StoneGeometry.get_instance()
-        shade = random.uniform(0.4, 0.7)
-        self.color = numpy.array([shade, shade, shade], dtype=numpy.float32)
-        self.scale_x = random.uniform(0.7, 1.3)
-        self.scale_y = random.uniform(0.5, 1.2)
-        self.scale_z = random.uniform(0.7, 1.3)
+        tint = random.uniform(0.88, 1.12)
+        self.color = numpy.array([tint, tint, tint * 0.96], dtype=numpy.float32)
+        if scale is None:
+            self.scale_x = random.uniform(0.7, 1.3)
+            self.scale_y = random.uniform(0.5, 1.2)
+            self.scale_z = random.uniform(0.7, 1.3)
+        elif isinstance(scale, (list, tuple)):
+            self.scale_x, self.scale_y, self.scale_z = scale
+        else:
+            self.scale_x = self.scale_y = self.scale_z = float(scale)
 
-        # Precompute the model matrix (scale -> rotate -> translate)
-        y = get_height(self.base_x, self.base_z)  # fixed Y position
-        rad = math.radians(self.rotation_y)
-        c = math.cos(rad)
-        s = math.sin(rad)
+        y = get_height(self.base_x, self.base_z)
+        self.base_y = y
+        self.visible = y >= 0.1
+        self.model = build_transform_matrix(
+            self.base_x, y, self.base_z, self.rotation_y, 1.0,
+            scale_x=self.scale_x, scale_y=self.scale_y, scale_z=self.scale_z,
+        )
 
-        # Scale matrix
-        scale = numpy.eye(4, dtype=numpy.float32)
-        scale[0, 0] = self.scale_x
-        scale[1, 1] = self.scale_y
-        scale[2, 2] = self.scale_z
-
-        # Rotation matrix
-        rot = numpy.eye(4, dtype=numpy.float32)
-        rot[0, 0] = c
-        rot[0, 2] = s
-        rot[2, 0] = -s
-        rot[2, 2] = c
-
-        # Combine: model = rot @ scale
-        self.model = numpy.dot(rot, scale)
-        # Apply translation
-        self.model[0, 3] = self.base_x
-        self.model[1, 3] = y
-        self.model[2, 3] = self.base_z
-
-    def draw(self, shader, view, projection):
+    def _apply_globals(self, shader, view, projection, light_dir,
+                       light_intensity, camera_pos):
         shader.use()
         shader.set_mat4("uView", view)
         shader.set_mat4("uProjection", projection)
+        shader.set_vec3("uLightDir", light_dir)
+        shader.set_float("uLightIntensity", light_intensity)
+        if camera_pos is None:
+            camera_pos = (0.0, 0.0, 0.0)
+        shader.set_vec3("uCameraPos", camera_pos)
+        shader.set_vec3("uFogColor", (0.1, 0.2, 0.3))
+        shader.set_float("uFogStart", 1e9)
+        shader.set_float("uFogEnd", 2e9)
+
+    def draw(self, shader, view, projection, light_dir=(0.0, 1.0, 0.0),
+             light_intensity=1.0, camera_pos=None, time=0.0):
+        if not self.visible:
+            return
+        self._apply_globals(shader, view, projection, light_dir,
+                            light_intensity, camera_pos)
+        self.draw_bound(shader)
+
+    def draw_bound(self, shader):
+        if not self.visible:
+            return
         shader.set_mat4("uModel", self.model)
         shader.set_vec3("uColor", self.color)
-
         glBindVertexArray(self.geometry.get_vao())
         glDrawElements(GL_TRIANGLES, self.geometry.get_vertex_count(), GL_UNSIGNED_INT, None)
         glBindVertexArray(0)
 
 
+# Descriptive aliases for the improved rock model.
+RockGeometry = StoneGeometry
+Rock = Stone
+
+
 class StoneManager:
-    def __init__(self, chunk_manager, chunk_size=16, spacing=1.0):
+    def __init__(self, chunk_manager, chunk_size=16, spacing=1.0,
+                 fog_color=(0.1, 0.2, 0.3), fog_start=1e9, fog_end=2e9):
         self.chunk_manager = chunk_manager
         self.shader = Shader(STONE_VERTEX_SHADER, STONE_FRAGMENT_SHADER)
         self.stones = {}
         self.loaded_chunks = set()
+        self.fog_color = numpy.array(fog_color, dtype=numpy.float32)
+        self.fog_start = float(fog_start)
+        self.fog_end = float(fog_end)
         # Optional: skip rocks whose spot is already covered by a saved wall.
         self.wall_manager = None
+        self.avoid_managers = ()
+        self.waterfall_manager = None
+
+    def _blocked(self, x, z, margin):
+        wall_manager = getattr(self, 'wall_manager', None)
+        if wall_manager is not None:
+            for wall in getattr(wall_manager, 'walls', ()):
+                if wall.overlaps_footprint(x, z, margin=margin):
+                    return True
+        for manager in getattr(self, 'avoid_managers', ()) or ():
+            checker = getattr(manager, 'overlaps_circle', None)
+            if callable(checker) and checker(x, z, margin):
+                return True
+        waterfall_manager = getattr(self, 'waterfall_manager', None)
+        if waterfall_manager is not None:
+            checker = getattr(waterfall_manager, 'overlaps_circle', None)
+            if callable(checker) and checker(x, z, margin):
+                return True
+        return False
 
     def _overlaps_any_wall(self, x, z, margin):
         wall_manager = getattr(self, 'wall_manager', None)
@@ -146,14 +187,12 @@ class StoneManager:
                 return True
         return False
 
-    def update(self):
+    def update(self, dt=0.0):
         current_chunks = set(self.chunk_manager.chunks.keys())
-        # Remove stones for unloaded chunks
         for chunk_key in list(self.loaded_chunks):
             if chunk_key not in current_chunks:
                 self.stones.pop(chunk_key, None)
                 self.loaded_chunks.discard(chunk_key)
-        # Add stones for newly loaded chunks
         for chunk_key in current_chunks:
             if chunk_key not in self.loaded_chunks:
                 chunk = self.chunk_manager.chunks[chunk_key]
@@ -161,13 +200,13 @@ class StoneManager:
                 kept_data = []
                 removed = False
                 for stone_data in chunk.stones:
-                    if self._overlaps_any_wall(stone_data['x'], stone_data['z'], 0.9):
+                    if self._blocked(stone_data['x'], stone_data['z'], 0.9):
                         removed = True
                         continue
                     stone = Stone(
                         stone_data['x'],
                         stone_data['z'],
-                        rotation_y=stone_data.get('rotation_y')
+                        rotation_y=stone_data.get('rotation_y'),
                     )
                     stones_list.append(stone)
                     kept_data.append(stone_data)
@@ -177,10 +216,28 @@ class StoneManager:
                 self.stones[chunk_key] = stones_list
                 self.loaded_chunks.add(chunk_key)
 
-    def draw(self, view, projection, light_dir, light_intensity):
+    def _bind_shader(self, view, projection, light_dir, light_intensity,
+                     camera_pos):
+        shader = self.shader
+        shader.use()
+        shader.set_mat4("uView", view)
+        shader.set_mat4("uProjection", projection)
+        shader.set_vec3("uLightDir", light_dir)
+        shader.set_float("uLightIntensity", light_intensity)
+        if camera_pos is None:
+            camera_pos = (0.0, 0.0, 0.0)
+        shader.set_vec3("uCameraPos", camera_pos)
+        shader.set_vec3("uFogColor", getattr(self, 'fog_color', (0.1, 0.2, 0.3)))
+        shader.set_float("uFogStart", getattr(self, 'fog_start', 1e9))
+        shader.set_float("uFogEnd", getattr(self, 'fog_end', 2e9))
+        return shader
+
+    def draw(self, view, projection, light_dir, light_intensity, camera_pos=None):
+        shader = self._bind_shader(view, projection, light_dir,
+                                   light_intensity, camera_pos)
         for stones_list in self.stones.values():
             for stone in stones_list:
-                stone.draw(self.shader, view, projection)
+                stone.draw_bound(shader)
 
     def _persist_chunk(self, chunk_key, chunk):
         serializer = getattr(self.chunk_manager, 'serializer', None)
@@ -216,8 +273,6 @@ class StoneManager:
             self.stones[chunk_key] = kept
             chunk = self.chunk_manager.chunks.get(chunk_key) if self.chunk_manager else None
             if chunk is not None:
-                # Stone dimensions are regenerated at load time, so use the
-                # largest possible scale when filtering the persisted data.
                 chunk.stones = [
                     data for data in chunk.stones
                     if not wall.overlaps_footprint(
@@ -229,3 +284,6 @@ class StoneManager:
     def shutdown(self):
         self.stones.clear()
         self.loaded_chunks.clear()
+
+
+RockManager = StoneManager

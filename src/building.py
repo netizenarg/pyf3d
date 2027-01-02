@@ -524,6 +524,8 @@ class WallManager:
         # wall manager stays usable (in tests) when they are all ``None``.
         self.tree_manager = None
         self.stone_manager = None
+        self.shrub_manager = None
+        self.grass_manager = None
         self.health_manager = None
         self.loot_manager = None
         self.mob_manager = None
@@ -536,12 +538,17 @@ class WallManager:
 
     def set_world_managers(self, tree_manager=None, stone_manager=None,
                            health_manager=None, loot_manager=None,
-                           mob_manager=None, remote_players_getter=None):
+                           mob_manager=None, remote_players_getter=None,
+                           shrub_manager=None, grass_manager=None):
         """Attach the managers used to clear the area of a new wall."""
         if tree_manager is not None:
             self.tree_manager = tree_manager
         if stone_manager is not None:
             self.stone_manager = stone_manager
+        if shrub_manager is not None:
+            self.shrub_manager = shrub_manager
+        if grass_manager is not None:
+            self.grass_manager = grass_manager
         if health_manager is not None:
             self.health_manager = health_manager
         if loot_manager is not None:
@@ -776,8 +783,12 @@ class WallManager:
     def _clear_objects(self, wall):
         """Remove stationary objects (trees, rocks, flowers, drops) in ``wall``."""
         removed = 0
-        for manager in (self.tree_manager, self.stone_manager,
-                        self.health_manager, self.loot_manager):
+        for manager in (getattr(self, 'tree_manager', None),
+                        getattr(self, 'stone_manager', None),
+                        getattr(self, 'shrub_manager', None),
+                        getattr(self, 'grass_manager', None),
+                        getattr(self, 'health_manager', None),
+                        getattr(self, 'loot_manager', None)):
             if manager is None:
                 continue
             remover = getattr(manager, 'remove_in_area', None)

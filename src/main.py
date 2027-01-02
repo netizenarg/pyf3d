@@ -43,6 +43,10 @@ from media.nocturne import Nocturne
 from media.track01 import Track01
 from media.track02 import Track02
 from media.track03 import Track03
+from media.track04 import Track04
+from media.track05 import Track05
+from media.track06 import Track06
+from media.track07 import Track07
 from media.album import Album
 from media.sounds import Sound
 
@@ -63,8 +67,13 @@ from chunks import ChunkManager
 from stones import StoneManager
 from trees import TreeManager
 from portal import PortalManager
-from house import HouseManager
+from house import HouseManager, HOUSE_ROOF_HEIGHT
 from building import WallManager
+from shrubs import ShrubManager
+from grass import GrassManager
+from water import WaterManager
+from springs import SpringManager
+from waterfall import WaterfallManager
 from target import Target
 from sky import Sky
 from health import HealthManager
@@ -150,6 +159,9 @@ def run_game():
     ffmpeg_params = config.get("ffmpeg_params", [])
     fog_color = numpy.array(config.get("fog_color", [0.1, 0.2, 0.3]))
     house_probability = config.get("house_probability", 0.5)   # approximate number of houses to spawn
+    water_probability = config.get("water_probability", 0.48)
+    spring_probability = config.get("spring_probability", 0.38)
+    waterfall_area_probability = config.get("waterfall_area_probability", 0.035)
     # Compute physical distance to furthest loaded chunk corner
     max_visible_dist = (chunk_size - 1) * (load_radius + 0.5)
     fog_start = max_visible_dist * 0.6   # 13.5
@@ -241,6 +253,10 @@ def run_game():
     music_album.add(Track01())
     music_album.add(Track02())
     music_album.add(Track03())
+    music_album.add(Track04())
+    music_album.add(Track05())
+    music_album.add(Track06())
+    music_album.add(Track07())
     music_album.set_volume(config.get("music_volume", 1.0))
     Sound.master_volume = max(0.0, min(1.0, config.get("sounds_volume", 1.0)))
     logging.debug(f'Album is done {glfw.get_time()}')
@@ -291,16 +307,25 @@ def run_game():
               fog_start=fog_start,
               fog_end=fog_end)
 
+    feature_fog_start = fog_start if draw_fog else 1e9
+    feature_fog_end = fog_end if draw_fog else 2e9
+
     stone_manager = StoneManager(
         chunk_manager,
         chunk_size=chunk_size,
-        spacing=terrain_spacing
+        spacing=terrain_spacing,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
     )
 
     tree_manager = TreeManager(
         chunk_manager,
         chunk_size=chunk_size,
-        spacing=terrain_spacing
+        spacing=terrain_spacing,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
     )
 
     portal_manager = PortalManager(chunk_manager)
@@ -312,11 +337,72 @@ def run_game():
         house_probability=house_probability
     )
 
+    water_manager = WaterManager(
+        chunk_manager,
+        probability=water_probability,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
+    )
+    spring_manager = SpringManager(
+        chunk_manager,
+        probability=spring_probability,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
+    )
+    waterfall_manager = WaterfallManager(
+        chunk_manager,
+        origin=(player.position[0], player.position[2]),
+        extra_probability=waterfall_area_probability,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
+    )
+    shrub_manager = ShrubManager(
+        chunk_manager,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
+    )
+    grass_manager = GrassManager(
+        chunk_manager,
+        fog_color=fog_color,
+        fog_start=feature_fog_start,
+        fog_end=feature_fog_end,
+    )
+
     building_manager = WallManager(player, house_manager=house_manager, config=config)
     player.wall_manager = building_manager
     # Let decorative managers skip objects that already sit inside a saved wall.
     tree_manager.wall_manager = building_manager
     stone_manager.wall_manager = building_manager
+    shrub_manager.wall_manager = building_manager
+    grass_manager.wall_manager = building_manager
+    water_manager.wall_manager = building_manager
+    spring_manager.wall_manager = building_manager
+
+    # Feature managers avoid each other.  WaterfallManager owns the home
+    # chunk around the spawn point, so the smaller water features and huts
+    # leave that chunk to the rocky waterfall landmark.
+    reserved = set(waterfall_manager.exclude_chunks)
+    water_manager.exclude_chunks = set(reserved)
+    spring_manager.exclude_chunks = set(reserved)
+    house_manager.exclude_chunks = set(reserved)
+    water_manager.avoid_managers = (spring_manager, waterfall_manager)
+    spring_manager.avoid_managers = (water_manager, waterfall_manager)
+    waterfall_manager.avoid_managers = (water_manager, spring_manager)
+    house_manager.avoid_managers = (water_manager, spring_manager, waterfall_manager)
+    shrub_manager.avoid_managers = (
+        water_manager, spring_manager, waterfall_manager, house_manager)
+    grass_manager.avoid_managers = (
+        water_manager, spring_manager, waterfall_manager, house_manager)
+    tree_manager.avoid_managers = (
+        water_manager, spring_manager, waterfall_manager, house_manager)
+    stone_manager.avoid_managers = (
+        water_manager, spring_manager, waterfall_manager, house_manager)
+    tree_manager.waterfall_manager = waterfall_manager
+    stone_manager.waterfall_manager = waterfall_manager
 
     health_manager = HealthManager(player, chunk_manager,
                                 chunk_size=chunk_size, spacing=terrain_spacing)
@@ -337,6 +423,8 @@ def run_game():
     building_manager.set_world_managers(
         tree_manager=tree_manager,
         stone_manager=stone_manager,
+        shrub_manager=shrub_manager,
+        grass_manager=grass_manager,
         health_manager=health_manager,
         loot_manager=loot_manager,
         mob_manager=mob_manager,
@@ -659,10 +747,15 @@ def run_game():
 
         chunk_manager.update(camera.position)
 
-        stone_manager.update()
-        tree_manager.update()
-        portal_manager.update(dt)
+        water_manager.update(dt)
+        spring_manager.update(dt)
+        waterfall_manager.update(dt)
         house_manager.update()
+        shrub_manager.update(dt)
+        grass_manager.update(dt)
+        stone_manager.update(dt)
+        tree_manager.update(dt)
+        portal_manager.update(dt)
         building_manager.update(dt)
         health_manager.update(dt)
         mob_manager.update(dt)
@@ -743,8 +836,14 @@ def run_game():
 
         shader_3d.use()
         chunk_manager.draw(shader_3d)
-        stone_manager.draw(view, proj, light_dir, light_intensity)
-        tree_manager.draw(view, proj, light_dir, light_intensity)
+        stone_manager.draw(view, proj, light_dir, light_intensity,
+                           camera.position)
+        tree_manager.draw(view, proj, light_dir, light_intensity,
+                          camera.position)
+        shrub_manager.draw(view, proj, light_dir, light_intensity,
+                           camera.position)
+        grass_manager.draw(view, proj, light_dir, light_intensity,
+                           camera.position)
         portal_manager.draw(view, proj, light_dir, light_intensity)
         house_manager.draw(view, proj, light_dir, light_intensity)
         health_manager.draw(view, proj, light_dir, light_intensity)
@@ -804,6 +903,16 @@ def run_game():
         # their blending works against terrain, houses, mobs and the hero.
         building_manager.draw(view, proj, light_dir, light_intensity, camera.position)
 
+        # Opaque spring models, then the transparent water features and the
+        # animated waterfall sheets.  Keeping them after all opaque geometry
+        # makes blending order-independent of the surrounding scene.
+        spring_manager.draw(view, proj, light_dir, light_intensity,
+                            camera.position)
+        water_manager.draw(view, proj, light_dir, light_intensity,
+                           camera.position)
+        waterfall_manager.draw(view, proj, light_dir, light_intensity,
+                               camera.position)
+
         glDepthMask(GL_FALSE)
         for rp in remote_players.values():
             health_percent = rp.health / rp.max_health
@@ -849,9 +958,15 @@ def run_game():
                 bounding_box.draw(center, (size, size, size), view, proj, (0, 1, 1))
             for houses_list in house_manager.houses.values():
                 for house in houses_list:
-                    center = (house.base_x, get_height(house.base_x, house.base_z) + 0.8, house.base_z)
-                    size = 1.5 * house.scale
-                    bounding_box.draw(center, (size, size * 1.5, size), view, proj, (0.5, 0.2, 0.8))
+                    wall_h = getattr(house, 'wall_height', 1.8 * house.scale)
+                    roof_h = HOUSE_ROOF_HEIGHT * house.scale
+                    center = (house.base_x,
+                              get_height(house.base_x, house.base_z)
+                              + (wall_h + roof_h) * 0.5,
+                              house.base_z)
+                    size = getattr(house, 'base_width', 1.5 * house.scale)
+                    bounding_box.draw(center, (size, wall_h + roof_h, size),
+                                      view, proj, (0.5, 0.2, 0.8))
             for wall in building_manager.walls:
                 bounding_box.draw(wall.center, (wall.width, wall.height, wall.thickness),
                                   view, proj, (0.2, 0.9, 1.0))
@@ -930,6 +1045,11 @@ def run_game():
     chunk_manager.save_all_chunks()
     stone_manager.shutdown()
     tree_manager.shutdown()
+    shrub_manager.shutdown()
+    grass_manager.shutdown()
+    water_manager.shutdown()
+    spring_manager.shutdown()
+    waterfall_manager.shutdown()
     house_manager.shutdown()
     building_manager.shutdown()
     mob_manager.shutdown()
